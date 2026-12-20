@@ -1,0 +1,291 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Line-oriented O3 differential test oracle for rattle-x509 over stdin/stdout.
+
+use std::io::{self, BufRead, Write};
+use std::string::String;
+use std::vec::Vec;
+
+use rattle_x509::{cert, der, verify};
+
+#[partial]
+fn hex_val(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else if b >= b'a' && b <= b'f' {
+        b - b'a' + 10
+    } else if b >= b'A' && b <= b'F' {
+        b - b'A' + 10
+    } else {
+        0
+    }
+}
+
+#[partial]
+fn decode_hex(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if s.len() == 1 && s[0] == b'-' {
+        return out;
+    }
+    let len = s.len();
+    let mut i: usize = 0;
+    while i < len && len - i >= 2 {
+        let hi = hex_val(s[i]);
+        let lo = hex_val(s[i + 1]);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+#[partial]
+fn encode_hex(bytes: &[u8]) -> String {
+    let hex_chars = b"0123456789abcdef";
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        out.push(hex_chars[((b >> 4) & 0x0f) as usize] as char);
+        out.push(hex_chars[(b & 0x0f) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+fn parse_u64(s: &[u8]) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as u64);
+        }
+        i += 1;
+    }
+    acc
+}
+
+#[partial]
+fn split_fields(line: &[u8]) -> Vec<Vec<u8>> {
+    let len = line.len();
+    let mut end = len;
+    while end > 0 && end <= len {
+        let c = line[end - 1];
+        if c == b'\n' || c == b'\r' || c == b' ' || c == b'\t' {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end > len {
+        end = len;
+    }
+    let mut fields = Vec::new();
+    let mut i: usize = 0;
+    while i < end {
+        while i < end && (line[i] == b' ' || line[i] == b'\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < end && line[i] != b' ' && line[i] != b'\t' {
+            i += 1;
+        }
+        if i > start && i <= len {
+            let mut tok = Vec::new();
+            let mut k = start;
+            while k < i {
+                tok.push(line[k]);
+                k += 1;
+            }
+            fields.push(tok);
+        }
+    }
+    fields
+}
+
+#[partial]
+fn der_err_name(e: der::DerError) -> &'static str {
+    match e {
+        der::DerError::UnexpectedEof => "UnexpectedEof",
+        der::DerError::TrailingBytes => "TrailingBytes",
+        der::DerError::HighTagNumberUnsupported => "HighTagNumberUnsupported",
+        der::DerError::IndefiniteLength => "IndefiniteLength",
+        der::DerError::NonCanonicalLength => "NonCanonicalLength",
+        der::DerError::UnexpectedTag => "UnexpectedTag",
+        der::DerError::DepthLimitExceeded => "DepthLimitExceeded",
+        der::DerError::InvalidBoolean => "InvalidBoolean",
+        der::DerError::InvalidInteger => "InvalidInteger",
+        der::DerError::InvalidBitString => "InvalidBitString",
+        der::DerError::InvalidNull => "InvalidNull",
+        der::DerError::InvalidOid => "InvalidOid",
+        der::DerError::InvalidTime => "InvalidTime",
+        der::DerError::OutputTooSmall => "OutputTooSmall",
+    }
+}
+
+#[partial]
+fn x509_err_name(e: cert::X509Error) -> &'static str {
+    match e {
+        cert::X509Error::MalformedDer => "MalformedDer",
+        cert::X509Error::TrailingBytes => "TrailingBytes",
+        cert::X509Error::DepthLimitExceeded => "DepthLimitExceeded",
+        cert::X509Error::UnsupportedVersion => "UnsupportedVersion",
+        cert::X509Error::InvalidSerial => "InvalidSerial",
+        cert::X509Error::UnsupportedAlgorithm => "UnsupportedAlgorithm",
+        cert::X509Error::AlgorithmMismatch => "AlgorithmMismatch",
+        cert::X509Error::InvalidAlgorithmParams => "InvalidAlgorithmParams",
+        cert::X509Error::InvalidName => "InvalidName",
+        cert::X509Error::InvalidValidity => "InvalidValidity",
+        cert::X509Error::InvalidPublicKey => "InvalidPublicKey",
+        cert::X509Error::InvalidSignatureEncoding => "InvalidSignatureEncoding",
+        cert::X509Error::InvalidUniqueId => "InvalidUniqueId",
+        cert::X509Error::ExtensionsNotAllowed => "ExtensionsNotAllowed",
+        cert::X509Error::DuplicateExtension => "DuplicateExtension",
+        cert::X509Error::InvalidBasicConstraints => "InvalidBasicConstraints",
+        cert::X509Error::InvalidKeyUsage => "InvalidKeyUsage",
+        cert::X509Error::InvalidSubjectAltName => "InvalidSubjectAltName",
+        cert::X509Error::InvalidExtensionEncoding => "InvalidExtensionEncoding",
+        cert::X509Error::TooManyExtensions => "TooManyExtensions",
+    }
+}
+
+#[partial]
+fn verify_err_name(e: verify::VerifyError) -> &'static str {
+    match e {
+        verify::VerifyError::ParseError => "ParseError",
+        verify::VerifyError::UnknownCriticalExtension => "UnknownCriticalExtension",
+        verify::VerifyError::InvalidTimestamp => "InvalidTimestamp",
+        verify::VerifyError::CertNotYetValid => "CertNotYetValid",
+        verify::VerifyError::CertExpired => "CertExpired",
+        verify::VerifyError::IssuerMismatch => "IssuerMismatch",
+        verify::VerifyError::IssuerNotCa => "IssuerNotCa",
+        verify::VerifyError::IssuerMissingKeyCertSign => "IssuerMissingKeyCertSign",
+        verify::VerifyError::PathLenConstraintViolated => "PathLenConstraintViolated",
+        verify::VerifyError::IssuerKeyNotEd25519 => "IssuerKeyNotEd25519",
+        verify::VerifyError::InvalidSignature => "InvalidSignature",
+        verify::VerifyError::HostnameMismatch => "HostnameMismatch",
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut handle = stdin.lock();
+    let mut out = stdout.lock();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = match handle.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let fields = split_fields(line.as_bytes());
+        if fields.len() == 0 {
+            continue;
+        }
+        let cmd = fields[0].as_slice();
+        if cmd == b"DER" && fields.len() >= 2 {
+            let data = decode_hex(fields[1].as_slice());
+            match der::validate_der_tree(data.as_slice()) {
+                Ok(d) => {
+                    let _ = writeln!(out, "OK {}", d);
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "ERR {}", der_err_name(e));
+                }
+            }
+        } else if cmd == b"PARSE" && fields.len() >= 2 {
+            let data = decode_hex(fields[1].as_slice());
+            match cert::parse_certificate(data.as_slice()) {
+                Ok(c) => {
+                    let fp = cert::fingerprint_sha256(data.as_slice());
+                    let fp_hex = encode_hex(fp.as_slice());
+                    let pk_hex = encode_hex(c.public_key.as_slice());
+                    let ca = if c.basic_constraints.is_ca { 1u8 } else { 0u8 };
+                    let unk = if c.has_unknown_critical_ext { 1u8 } else { 0u8 };
+                    let _ = writeln!(
+                        out,
+                        "OK v={} ca={} ku={} san={} unk={} pk={} sha256={}",
+                        c.version,
+                        ca,
+                        c.key_usage.bits,
+                        c.san.count,
+                        unk,
+                        pk_hex,
+                        fp_hex
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "ERR {}", x509_err_name(e));
+                }
+            }
+        } else if cmd == b"VERIFY_ROOT" && fields.len() >= 3 {
+            let now = parse_u64(fields[1].as_slice());
+            let root = decode_hex(fields[2].as_slice());
+            match verify::verify_root(root.as_slice(), now) {
+                Ok(_) => { let _ = writeln!(out, "OK"); }
+                Err(e) => { let _ = writeln!(out, "ERR {}", verify_err_name(e)); }
+            }
+        } else if cmd == b"VERIFY2" && fields.len() >= 4 {
+            let now = parse_u64(fields[1].as_slice());
+            let leaf = decode_hex(fields[2].as_slice());
+            let root = decode_hex(fields[3].as_slice());
+            match verify::verify_chain_2(leaf.as_slice(), root.as_slice(), now) {
+                Ok(_) => { let _ = writeln!(out, "OK"); }
+                Err(e) => { let _ = writeln!(out, "ERR {}", verify_err_name(e)); }
+            }
+        } else if cmd == b"VERIFY3" && fields.len() >= 5 {
+            let now = parse_u64(fields[1].as_slice());
+            let leaf = decode_hex(fields[2].as_slice());
+            let inter = decode_hex(fields[3].as_slice());
+            let root = decode_hex(fields[4].as_slice());
+            match verify::verify_chain_3(leaf.as_slice(), inter.as_slice(), root.as_slice(), now) {
+                Ok(_) => { let _ = writeln!(out, "OK"); }
+                Err(e) => { let _ = writeln!(out, "ERR {}", verify_err_name(e)); }
+            }
+        } else if cmd == b"VERIFY4" && fields.len() >= 6 {
+            let now = parse_u64(fields[1].as_slice());
+            let leaf = decode_hex(fields[2].as_slice());
+            let inter2 = decode_hex(fields[3].as_slice());
+            let inter1 = decode_hex(fields[4].as_slice());
+            let root = decode_hex(fields[5].as_slice());
+            match verify::verify_chain_4(
+                leaf.as_slice(),
+                inter2.as_slice(),
+                inter1.as_slice(),
+                root.as_slice(),
+                now,
+            ) {
+                Ok(_) => { let _ = writeln!(out, "OK"); }
+                Err(e) => { let _ = writeln!(out, "ERR {}", verify_err_name(e)); }
+            }
+        } else if cmd == b"VERIFY3_DNS" && fields.len() >= 6 {
+            let now = parse_u64(fields[1].as_slice());
+            let host = fields[2].as_slice();
+            let leaf = decode_hex(fields[3].as_slice());
+            let inter = decode_hex(fields[4].as_slice());
+            let root = decode_hex(fields[5].as_slice());
+            match verify::verify_chain_3_for_dns(
+                leaf.as_slice(),
+                inter.as_slice(),
+                root.as_slice(),
+                now,
+                host,
+            ) {
+                Ok(_) => { let _ = writeln!(out, "OK"); }
+                Err(e) => { let _ = writeln!(out, "ERR {}", verify_err_name(e)); }
+            }
+        } else {
+            let _ = writeln!(out, "ERR UnknownCommand");
+        }
+        let _ = out.flush();
+    }
+}
