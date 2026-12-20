@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "x509_cert",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//sha256:crypto_sha256",
+        "@rattle_crypto//sha512:crypto_sha512",
+        "//der:x509_der",
+    ],
+)
+
+rattle_test(
+    name = "x509_cert_test",
+    size = "small",
+    crate = ":x509_cert",
+)

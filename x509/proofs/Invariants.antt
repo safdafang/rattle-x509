@@ -1,0 +1,80 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.x509_cert.crate.given use
+    ascii_eq_ci-given, parse_certificate-given, parse_extensions-given, parse_name-given,
+    parse_san-given, parse_spki-given, san_contains_dns-given
+from Rattle.x509_cert.specs use MAX_EXTENSIONS
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub parse_name {𝓁} : parse_name-given {𝓁, _}
+parse_name = record {
+  walk_rdns = λ now.
+      (now.name_seq.value_start ≤ now.rdn_pos)
+      × (now.rdn_pos ≤ now.name_seq.value_end)
+      × (now.rdn_count ≤ now.rdn_pos - now.name_seq.value_start);
+  walk_rdns-measure = λ now. now.name_seq.value_end - now.rdn_pos;
+  walk_atvs = λ now.
+      (now.rdn_set.value_start ≤ now.atv_pos)
+      × (now.atv_pos ≤ now.rdn_set.value_end);
+  walk_atvs-measure = λ now. now.rdn_set.value_end - now.atv_pos;
+}
+
+abbrev pub parse_spki {𝓁} : parse_spki-given {𝓁, _}
+parse_spki = record {
+  copy_pk = λ now. now.i ≤ 32;
+  copy_pk-measure = λ now. 32 - now.i;
+}
+
+abbrev pub parse_san {𝓁} : parse_san-given {𝓁, _}
+parse_san = record {
+  walk_san = λ now.
+      (now.seq.value_start ≤ now.pos)
+      × (now.pos ≤ now.seq.value_end)
+      × (now.count ≤ now.pos - now.seq.value_start)
+      × (now.dns_count ≤ now.count)
+      × (now.ip_count ≤ now.count);
+  walk_san-measure = λ now. now.seq.value_end - now.pos;
+}
+
+abbrev pub parse_extensions {𝓁} : parse_extensions-given {𝓁, _}
+parse_extensions = record {
+  walk_exts = λ now.
+      (now.ext_seq.value_start ≤ now.cur)
+      × (now.cur ≤ now.ext_seq.value_end)
+      × (now.ext_count ≤ MAX_EXTENSIONS)
+      × (length now.seen_starts ≡ MAX_EXTENSIONS)
+      × (length now.seen_ends ≡ MAX_EXTENSIONS)
+      × (now.san.entries_span.start ≤ now.san.entries_span.end)
+      × (now.san.entries_span.end ≤ length now.args.buf.now)
+      × ((k : ℕ) → k < now.ext_count →
+            (get_or now.seen_starts k 0 ≤ get_or now.seen_ends k 0)
+            × (get_or now.seen_ends k 0 ≤ length now.args.buf.now));
+  walk_exts-measure = λ now. now.ext_seq.value_end - now.cur;
+  check_dup = λ now. now.d ≤ now.ext_count;
+  check_dup-measure = λ now. now.ext_count - now.d;
+}
+
+abbrev pub parse_certificate {𝓁} : parse_certificate-given {𝓁, _}
+parse_certificate = record {
+  copy_sig = λ now. now.i ≤ 64;
+  copy_sig-measure = λ now. 64 - now.i;
+}
+
+abbrev pub ascii_eq_ci {𝓁} : ascii_eq_ci-given {𝓁, _}
+ascii_eq_ci = record {
+  cmp_ci = λ now. now.i ≤ now.n;
+  cmp_ci-measure = λ now. now.n - now.i;
+}
+
+abbrev pub san_contains_dns {𝓁} : san_contains_dns-given {𝓁, _}
+san_contains_dns = record {
+  scan_san = λ now.
+      (now.args.cert.now.san.entries_span.start ≤ now.pos)
+      × (now.pos ≤ now.end);
+  scan_san-measure = λ now. now.end - now.pos;
+  check_label = λ now. now.j ≤ now.prefix_len;
+  check_label-measure = λ now. now.prefix_len - now.j;
+}

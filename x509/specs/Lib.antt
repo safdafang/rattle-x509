@@ -1,0 +1,14 @@
+-- Formal specifications for RFC 5280 X.509 v3 certificate parsing.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+
+abbrev pub MAX_EXTENSIONS : ℕ
+MAX_EXTENSIONS = 64
+
+-- Valid half-open byte span `[start, end)` inside a buffer of length `buf_len`.
+abbrev pub ValidSpan : ℕ → ℕ → ℕ → Type 0
+ValidSpan start end_pos buf_len = (start ≤ end_pos) × (end_pos ≤ buf_len)
+
+-- Non-empty half-open byte span `[start, end)` inside a buffer of length `buf_len`.
+abbrev pub NonEmptySpan : ℕ → ℕ → ℕ → Type 0
+NonEmptySpan start end_pos buf_len = (start < end_pos) × (end_pos ≤ buf_len)

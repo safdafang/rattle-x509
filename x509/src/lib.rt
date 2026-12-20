@@ -1,0 +1,1094 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation RFC 5280 X.509 v3 certificate parser.
+
+ghost { from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌ };
+ghost { from native.List use get_or, length };
+
+use crypto_sha256::digest as sha256_digest;
+use crypto_sha512::digest as sha512_digest;
+use x509_der::{
+    DerError, Span, TAG_BIT_STRING, TAG_BOOLEAN, TAG_CONTEXT_CONSTRUCTED_0,
+    TAG_CONTEXT_CONSTRUCTED_3, TAG_CONTEXT_PRIMITIVE_1, TAG_CONTEXT_PRIMITIVE_2,
+    TAG_CONTEXT_PRIMITIVE_7, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE, TAG_SET,
+    enter_constructed, read_bit_string, read_boolean, read_exact_tlv, read_integer_span,
+    read_octet_string, read_oid, read_tagged_tlv, read_time, read_tlv, read_u64, slice_eq,
+    spans_eq, validate_der_tree, validate_oid_bytes,
+};
+
+pub const MAX_EXTENSIONS: usize = 64;
+
+pub const OID_ED25519: [u8; 3] = [0x2B, 0x65, 0x70];
+pub const OID_X25519: [u8; 3] = [0x2B, 0x65, 0x6E];
+pub const OID_EXT_SUBJECT_KEY_ID: [u8; 3] = [0x55, 0x1D, 0x0E];
+pub const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x0F];
+pub const OID_EXT_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1D, 0x11];
+pub const OID_EXT_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x13];
+pub const OID_EXT_AUTHORITY_KEY_ID: [u8; 3] = [0x55, 0x1D, 0x23];
+pub const OID_EXT_EXTENDED_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x25];
+pub const OID_ATTR_COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
+
+pub const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
+pub const KU_CONTENT_COMMITMENT: u16 = 1 << 1;
+pub const KU_KEY_ENCIPHERMENT: u16 = 1 << 2;
+pub const KU_DATA_ENCIPHERMENT: u16 = 1 << 3;
+pub const KU_KEY_AGREEMENT: u16 = 1 << 4;
+pub const KU_KEY_CERT_SIGN: u16 = 1 << 5;
+pub const KU_CRL_SIGN: u16 = 1 << 6;
+pub const KU_ENCIPHER_ONLY: u16 = 1 << 7;
+pub const KU_DECIPHER_ONLY: u16 = 1 << 8;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum X509Error {
+    MalformedDer,
+    TrailingBytes,
+    DepthLimitExceeded,
+    UnsupportedVersion,
+    InvalidSerial,
+    UnsupportedAlgorithm,
+    AlgorithmMismatch,
+    InvalidAlgorithmParams,
+    InvalidName,
+    InvalidValidity,
+    InvalidPublicKey,
+    InvalidSignatureEncoding,
+    InvalidUniqueId,
+    ExtensionsNotAllowed,
+    DuplicateExtension,
+    InvalidBasicConstraints,
+    InvalidKeyUsage,
+    InvalidSubjectAltName,
+    InvalidExtensionEncoding,
+    TooManyExtensions,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SignatureAlg {
+    Ed25519,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum PublicKeyAlg {
+    Ed25519,
+    X25519,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct BasicConstraints {
+    pub present: bool,
+    pub critical: bool,
+    pub is_ca: bool,
+    pub has_path_len: bool,
+    pub path_len: u32,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct KeyUsage {
+    pub present: bool,
+    pub critical: bool,
+    pub bits: u16,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct SubjectAltName {
+    pub present: bool,
+    pub critical: bool,
+    pub entries_span: Span,
+    pub count: usize,
+    pub dns_count: usize,
+    pub ip_count: usize,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Certificate {
+    pub tbs_span: Span,
+    pub version: u8,
+    pub serial_span: Span,
+    pub sig_alg: SignatureAlg,
+    pub issuer_span: Span,
+    pub not_before_abs: u64,
+    pub not_after_abs: u64,
+    pub subject_span: Span,
+    pub spki_alg: PublicKeyAlg,
+    pub public_key: [u8; 32],
+    pub basic_constraints: BasicConstraints,
+    pub key_usage: KeyUsage,
+    pub san: SubjectAltName,
+    pub extension_count: usize,
+    pub has_unknown_critical_ext: bool,
+    pub signature: [u8; 64],
+}
+
+#[inline]
+fn map_der_err(e: DerError) -> X509Error {
+    match e {
+        DerError::TrailingBytes => X509Error::TrailingBytes,
+        DerError::DepthLimitExceeded => X509Error::DepthLimitExceeded,
+        _ => X509Error::MalformedDer,
+    }
+}
+
+/// Computes the SHA-256 fingerprint of a DER-encoded certificate.
+pub fn fingerprint_sha256(cert_der: &[u8]) -> [u8; 32] {
+    sha256_digest(cert_der)
+}
+
+/// Computes the SHA-512 fingerprint of a DER-encoded certificate.
+pub fn fingerprint_sha512(cert_der: &[u8]) -> [u8; 64] {
+    sha512_digest(cert_der)
+}
+
+/// Parses an Ed25519 `AlgorithmIdentifier` per RFC 8410 Section 3 (OID only, parameters MUST be absent).
+fn parse_sig_alg_id(buf: &[u8], pos: usize, end: usize, depth: usize) -> Result<(SignatureAlg, usize), X509Error>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦ (pos < pair.1) × (pair.1 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let seq = match enter_constructed(buf, pos, end, TAG_SEQUENCE, depth) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let (oid_span, after_oid) = match read_oid(buf, seq.value_start, seq.value_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::UnsupportedAlgorithm),
+    };
+    if !slice_eq(buf, oid_span, OID_ED25519.as_slice()) {
+        return Err(X509Error::UnsupportedAlgorithm);
+    }
+    if after_oid != seq.value_end {
+        return Err(X509Error::InvalidAlgorithmParams);
+    }
+    Ok((SignatureAlg::Ed25519, seq.value_end))
+}
+
+/// Parses an RFC 8410 `AlgorithmIdentifier` for SubjectPublicKeyInfo (Ed25519 or X25519, no params).
+fn parse_spki_alg_id(buf: &[u8], pos: usize, end: usize, depth: usize) -> Result<(PublicKeyAlg, usize), X509Error>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦ (pos < pair.1) × (pair.1 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let seq = match enter_constructed(buf, pos, end, TAG_SEQUENCE, depth) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let (oid_span, after_oid) = match read_oid(buf, seq.value_start, seq.value_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::UnsupportedAlgorithm),
+    };
+    let alg = if slice_eq(buf, oid_span, OID_ED25519.as_slice()) {
+        PublicKeyAlg::Ed25519
+    } else if slice_eq(buf, oid_span, OID_X25519.as_slice()) {
+        PublicKeyAlg::X25519
+    } else {
+        return Err(X509Error::UnsupportedAlgorithm);
+    };
+    if after_oid != seq.value_end {
+        return Err(X509Error::InvalidAlgorithmParams);
+    }
+    Ok((alg, seq.value_end))
+}
+
+/// Validates an X.501 `Name` (`SEQUENCE OF SET OF SEQUENCE { OID, ANY }`).
+fn parse_name(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+    require_non_empty: bool,
+    depth: usize,
+) -> Result<(Span, usize), X509Error>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures valid {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0.start ≡ pos)
+                × (pair.0.end ≡ pair.1)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let name_seq = match enter_constructed(buf, pos, end, TAG_SEQUENCE, depth) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let mut rdn_pos = name_seq.value_start;
+    let mut rdn_count: usize = 0;
+    'walk_rdns: while rdn_pos < name_seq.value_end {
+        let rdn_set = match enter_constructed(buf, rdn_pos, name_seq.value_end, TAG_SET, depth + 1) {
+            Ok(t) => t,
+            Err(_) => return Err(X509Error::InvalidName),
+        };
+        if rdn_set.value_start == rdn_set.value_end {
+            return Err(X509Error::InvalidName);
+        }
+        let mut atv_pos = rdn_set.value_start;
+        'walk_atvs: while atv_pos < rdn_set.value_end {
+            let atv_seq = match enter_constructed(buf, atv_pos, rdn_set.value_end, TAG_SEQUENCE, depth + 2) {
+                Ok(t) => t,
+                Err(_) => return Err(X509Error::InvalidName),
+            };
+            let (_, after_oid) = match read_oid(buf, atv_seq.value_start, atv_seq.value_end) {
+                Ok(v) => v,
+                Err(_) => return Err(X509Error::InvalidName),
+            };
+            if after_oid >= atv_seq.value_end {
+                return Err(X509Error::InvalidName);
+            }
+            let val_tlv = match read_exact_tlv(buf, after_oid, atv_seq.value_end) {
+                Ok(t) => t,
+                Err(_) => return Err(X509Error::InvalidName),
+            };
+            if val_tlv.value_start == val_tlv.value_end {
+                return Err(X509Error::InvalidName);
+            }
+            atv_pos = atv_seq.value_end;
+        }
+        rdn_count += 1;
+        rdn_pos = rdn_set.value_end;
+    }
+    if require_non_empty && rdn_count == 0 {
+        return Err(X509Error::InvalidName);
+    }
+    Ok((Span { start: name_seq.header_start, end: name_seq.value_end }, name_seq.value_end))
+}
+
+fn parse_validity(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+    depth: usize,
+) -> Result<(u64, u64, usize), X509Error>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok triple ↦ (pos < triple.2) × (triple.2 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let seq = match enter_constructed(buf, pos, end, TAG_SEQUENCE, depth) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let (not_before, p1) = match read_time(buf, seq.value_start, seq.value_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::InvalidValidity),
+    };
+    let (not_after, p2) = match read_time(buf, p1, seq.value_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::InvalidValidity),
+    };
+    if p2 != seq.value_end {
+        return Err(X509Error::InvalidValidity);
+    }
+    Ok((not_before.abs_secs, not_after.abs_secs, seq.value_end))
+}
+
+fn parse_spki(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+    depth: usize,
+) -> Result<(PublicKeyAlg, [u8; 32], usize), X509Error>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok triple ↦ (pos < triple.2) × (triple.2 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let seq = match enter_constructed(buf, pos, end, TAG_SEQUENCE, depth) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let (alg, p1) = match parse_spki_alg_id(buf, seq.value_start, seq.value_end, depth + 1) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let bs = match read_bit_string(buf, p1, seq.value_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::InvalidPublicKey),
+    };
+    if bs.next_pos != seq.value_end {
+        return Err(X509Error::InvalidPublicKey);
+    }
+    if bs.unused_bits != 0 || bs.data_end - bs.data_start != 32 {
+        return Err(X509Error::InvalidPublicKey);
+    }
+    let mut key = [0u8; 32];
+    let mut i: usize = 0;
+    'copy_pk: while i < 32 {
+        key[i] = buf[bs.data_start + i];
+        i += 1;
+    }
+    Ok((alg, key, seq.value_end))
+}
+
+fn parse_basic_constraints(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    critical: bool,
+) -> Result<BasicConstraints, X509Error>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    let seq = match read_exact_tlv(buf, start, end) {
+        Ok(t) => t,
+        Err(_) => return Err(X509Error::InvalidBasicConstraints),
+    };
+    if seq.tag != TAG_SEQUENCE {
+        return Err(X509Error::InvalidBasicConstraints);
+    }
+    let mut pos = seq.value_start;
+    let mut is_ca = false;
+    let mut has_path_len = false;
+    let mut path_len: u32 = 0;
+
+    if pos < seq.value_end && buf[pos] == TAG_BOOLEAN {
+        let (ca_val, p1) = match read_boolean(buf, pos, seq.value_end) {
+            Ok(v) => v,
+            Err(_) => return Err(X509Error::InvalidBasicConstraints),
+        };
+        if !ca_val {
+            return Err(X509Error::InvalidBasicConstraints);
+        }
+        is_ca = true;
+        pos = p1;
+    }
+    if pos < seq.value_end && buf[pos] == TAG_INTEGER {
+        let (pl_u64, p2) = match read_u64(buf, pos, seq.value_end) {
+            Ok(v) => v,
+            Err(_) => return Err(X509Error::InvalidBasicConstraints),
+        };
+        if !is_ca || pl_u64 > 0xFFFF_FFFF {
+            return Err(X509Error::InvalidBasicConstraints);
+        }
+        has_path_len = true;
+        path_len = pl_u64 as u32;
+        pos = p2;
+    }
+    if pos != seq.value_end {
+        return Err(X509Error::InvalidBasicConstraints);
+    }
+    Ok(BasicConstraints {
+        present: true,
+        critical,
+        is_ca,
+        has_path_len,
+        path_len,
+    })
+}
+
+fn parse_key_usage(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    critical: bool,
+) -> Result<KeyUsage, X509Error>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    let bs = match read_bit_string(buf, start, end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::InvalidKeyUsage),
+    };
+    if bs.next_pos != end {
+        return Err(X509Error::InvalidKeyUsage);
+    }
+    let dlen = bs.data_end - bs.data_start;
+    if dlen == 0 || dlen > 2 {
+        return Err(X509Error::InvalidKeyUsage);
+    }
+    let b0 = buf[bs.data_start];
+    let mut bits: u16 = 0;
+    if (b0 & 0x80) != 0 { bits |= KU_DIGITAL_SIGNATURE; }
+    if (b0 & 0x40) != 0 { bits |= KU_CONTENT_COMMITMENT; }
+    if (b0 & 0x20) != 0 { bits |= KU_KEY_ENCIPHERMENT; }
+    if (b0 & 0x10) != 0 { bits |= KU_DATA_ENCIPHERMENT; }
+    if (b0 & 0x08) != 0 { bits |= KU_KEY_AGREEMENT; }
+    if (b0 & 0x04) != 0 { bits |= KU_KEY_CERT_SIGN; }
+    if (b0 & 0x02) != 0 { bits |= KU_CRL_SIGN; }
+    if (b0 & 0x01) != 0 { bits |= KU_ENCIPHER_ONLY; }
+    if dlen == 2 {
+        let b1 = buf[bs.data_start + 1];
+        if (b1 & 0x7F) != 0 {
+            return Err(X509Error::InvalidKeyUsage);
+        }
+        if (b1 & 0x80) != 0 {
+            bits |= KU_DECIPHER_ONLY;
+        }
+    }
+    Ok(KeyUsage { present: true, critical, bits })
+}
+
+fn parse_san(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    critical: bool,
+) -> Result<SubjectAltName, X509Error>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+    ensures valid_span {
+        elim result [
+            Ok s ↦ (start ≤ s.entries_span.start) × (s.entries_span.start ≤ s.entries_span.end) × (s.entries_span.end ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let seq = match read_exact_tlv(buf, start, end) {
+        Ok(t) => t,
+        Err(_) => return Err(X509Error::InvalidSubjectAltName),
+    };
+    if seq.tag != TAG_SEQUENCE {
+        return Err(X509Error::InvalidSubjectAltName);
+    }
+    if seq.value_start == seq.value_end {
+        return Err(X509Error::InvalidSubjectAltName);
+    }
+    let mut pos = seq.value_start;
+    let mut count: usize = 0;
+    let mut dns_count: usize = 0;
+    let mut ip_count: usize = 0;
+    'walk_san: while pos < seq.value_end {
+        let gn = match read_tlv(buf, pos, seq.value_end) {
+            Ok(t) => t,
+            Err(_) => return Err(X509Error::InvalidSubjectAltName),
+        };
+        if gn.tag == TAG_CONTEXT_PRIMITIVE_2 {
+            // dNSName [2] IMPLICIT IA5String
+            if gn.value_start == gn.value_end {
+                return Err(X509Error::InvalidSubjectAltName);
+            }
+            dns_count += 1;
+        } else if gn.tag == TAG_CONTEXT_PRIMITIVE_7 {
+            // iPAddress [7] IMPLICIT OCTET STRING (4 bytes IPv4 or 16 bytes IPv6)
+            let iplen = gn.value_end - gn.value_start;
+            if iplen != 4 && iplen != 16 {
+                return Err(X509Error::InvalidSubjectAltName);
+            }
+            ip_count += 1;
+        } else if gn.tag == 0x88 {
+            // registeredID [8] IMPLICIT OBJECT IDENTIFIER
+            if validate_oid_bytes(buf, gn.value_start, gn.value_end).is_err() {
+                return Err(X509Error::InvalidSubjectAltName);
+            }
+        } else if gn.tag == 0xA0 || gn.tag == 0x81 || gn.tag == 0xA3
+            || gn.tag == 0xA4 || gn.tag == 0xA5 || gn.tag == 0x86
+        {
+            // Other standard GeneralName variants
+        } else {
+            return Err(X509Error::InvalidSubjectAltName);
+        }
+        count += 1;
+        pos = gn.value_end;
+    }
+    Ok(SubjectAltName {
+        present: true,
+        critical,
+        entries_span: Span { start: seq.value_start, end: seq.value_end },
+        count,
+        dns_count,
+        ip_count,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ParsedExtensions {
+    basic_constraints: BasicConstraints,
+    key_usage: KeyUsage,
+    san: SubjectAltName,
+    count: usize,
+    has_unknown_critical: bool,
+}
+
+fn parse_extensions(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+    depth: usize,
+) -> Result<(ParsedExtensions, usize), X509Error>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures valid {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0.san.entries_span.start ≤ pair.0.san.entries_span.end)
+                × (pair.0.san.entries_span.end ≤ length buf.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let ext_wrapper = match enter_constructed(buf, pos, end, TAG_CONTEXT_CONSTRUCTED_3, depth) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let ext_seq = match enter_constructed(
+        buf,
+        ext_wrapper.value_start,
+        ext_wrapper.value_end,
+        TAG_SEQUENCE,
+        depth + 1,
+    ) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    if ext_seq.value_end != ext_wrapper.value_end {
+        return Err(X509Error::TrailingBytes);
+    }
+    if ext_seq.value_start == ext_seq.value_end {
+        return Err(X509Error::InvalidExtensionEncoding);
+    }
+
+    let mut bc = BasicConstraints {
+        present: false,
+        critical: false,
+        is_ca: false,
+        has_path_len: false,
+        path_len: 0,
+    };
+    let mut ku = KeyUsage {
+        present: false,
+        critical: false,
+        bits: 0,
+    };
+    let mut san = SubjectAltName {
+        present: false,
+        critical: false,
+        entries_span: Span { start: 0, end: 0 },
+        count: 0,
+        dns_count: 0,
+        ip_count: 0,
+    };
+    let mut has_unknown_critical = false;
+    let mut seen_starts = [0usize; 64];
+    let mut seen_ends = [0usize; 64];
+    let mut ext_count: usize = 0;
+
+    let mut cur = ext_seq.value_start;
+    'walk_exts: while cur < ext_seq.value_end {
+        let ext = match enter_constructed(buf, cur, ext_seq.value_end, TAG_SEQUENCE, depth + 2) {
+            Ok(t) => t,
+            Err(e) => return Err(map_der_err(e)),
+        };
+        let (oid_span, p1) = match read_oid(buf, ext.value_start, ext.value_end) {
+            Ok(v) => v,
+            Err(_) => return Err(X509Error::InvalidExtensionEncoding),
+        };
+
+        // Check for duplicate extension OIDs (RFC 5280 Section 4.2)
+        let mut d: usize = 0;
+        'check_dup: while d < ext_count {
+            let prev = Span { start: seen_starts[d], end: seen_ends[d] };
+            if spans_eq(buf, prev, buf, oid_span) {
+                return Err(X509Error::DuplicateExtension);
+            }
+            d += 1;
+        }
+        if ext_count >= MAX_EXTENSIONS {
+            return Err(X509Error::TooManyExtensions);
+        }
+        seen_starts[ext_count] = oid_span.start;
+        seen_ends[ext_count] = oid_span.end;
+        ext_count += 1;
+
+        let mut p_cur = p1;
+        let mut critical = false;
+        if p_cur < ext.value_end && buf[p_cur] == TAG_BOOLEAN {
+            let (cval, p2) = match read_boolean(buf, p_cur, ext.value_end) {
+                Ok(v) => v,
+                Err(_) => return Err(X509Error::InvalidExtensionEncoding),
+            };
+            // Strict DER: critical BOOLEAN DEFAULT FALSE must be omitted when FALSE.
+            if !cval {
+                return Err(X509Error::InvalidExtensionEncoding);
+            }
+            critical = true;
+            p_cur = p2;
+        }
+
+        let (val_span, p_end) = match read_octet_string(buf, p_cur, ext.value_end) {
+            Ok(v) => v,
+            Err(_) => return Err(X509Error::InvalidExtensionEncoding),
+        };
+        if p_end != ext.value_end {
+            return Err(X509Error::InvalidExtensionEncoding);
+        }
+
+        if slice_eq(buf, oid_span, OID_EXT_BASIC_CONSTRAINTS.as_slice()) {
+            bc = match parse_basic_constraints(buf, val_span.start, val_span.end, critical) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+        } else if slice_eq(buf, oid_span, OID_EXT_KEY_USAGE.as_slice()) {
+            ku = match parse_key_usage(buf, val_span.start, val_span.end, critical) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+        } else if slice_eq(buf, oid_span, OID_EXT_SUBJECT_ALT_NAME.as_slice()) {
+            san = match parse_san(buf, val_span.start, val_span.end, critical) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+        } else {
+            // Validate inner DER structure of non-parsed extensions
+            if validate_der_tree(&buf[val_span.start..val_span.end]).is_err() {
+                return Err(X509Error::InvalidExtensionEncoding);
+            }
+            if critical {
+                has_unknown_critical = true;
+            }
+        }
+        cur = ext.value_end;
+    }
+
+    Ok((
+        ParsedExtensions {
+            basic_constraints: bc,
+            key_usage: ku,
+            san,
+            count: ext_count,
+            has_unknown_critical,
+        },
+        ext_wrapper.value_end,
+    ))
+}
+
+/// Parses a DER-encoded X.509 certificate with zero heap allocation and strict RFC 5280 +
+/// ITU-T X.690 DER enforcement.
+pub fn parse_certificate(buf: &[u8]) -> Result<Certificate, X509Error>
+    ensures valid_spans {
+        elim result [
+            Ok c ↦
+                specs.NonEmptySpan c.tbs_span.start c.tbs_span.end (length buf.now)
+                × specs.NonEmptySpan c.serial_span.start c.serial_span.end (length buf.now)
+                × specs.NonEmptySpan c.issuer_span.start c.issuer_span.end (length buf.now)
+                × specs.NonEmptySpan c.subject_span.start c.subject_span.end (length buf.now)
+                × specs.ValidSpan c.san.entries_span.start c.san.entries_span.end (length buf.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let buf_len = buf.len();
+    // Enforce whole-tree canonical DER, zero trailing bytes, and hard depth limit first.
+    match validate_der_tree(buf) {
+        Ok(_) => {}
+        Err(e) => return Err(map_der_err(e)),
+    }
+
+    let cert_seq = match read_exact_tlv(buf, 0, buf_len) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    if cert_seq.tag != TAG_SEQUENCE {
+        return Err(X509Error::MalformedDer);
+    }
+
+    // 1. tbsCertificate SEQUENCE
+    let tbs_tlv = match enter_constructed(buf, cert_seq.value_start, cert_seq.value_end, TAG_SEQUENCE, 1) {
+        Ok(t) => t,
+        Err(e) => return Err(map_der_err(e)),
+    };
+    let tbs_span = Span { start: tbs_tlv.header_start, end: tbs_tlv.value_end };
+    let mut pos = tbs_tlv.value_start;
+    let tbs_end = tbs_tlv.value_end;
+
+    // 1a. version [0] EXPLICIT Version DEFAULT v1 (0)
+    let mut version: u8 = 0;
+    if pos < tbs_end && buf[pos] == TAG_CONTEXT_CONSTRUCTED_0 {
+        let ver_wrap = match enter_constructed(buf, pos, tbs_end, TAG_CONTEXT_CONSTRUCTED_0, 2) {
+            Ok(t) => t,
+            Err(e) => return Err(map_der_err(e)),
+        };
+        let (ver_u64, after_ver) = match read_u64(buf, ver_wrap.value_start, ver_wrap.value_end) {
+            Ok(v) => v,
+            Err(_) => return Err(X509Error::UnsupportedVersion),
+        };
+        if after_ver != ver_wrap.value_end {
+            return Err(X509Error::UnsupportedVersion);
+        }
+        // Strict DER: v1 (0) is DEFAULT and must not be encoded explicitly.
+        if ver_u64 != 1 && ver_u64 != 2 {
+            return Err(X509Error::UnsupportedVersion);
+        }
+        version = ver_u64 as u8;
+        pos = ver_wrap.value_end;
+    }
+
+    // 1b. serialNumber INTEGER
+    let (serial_span, p_after_serial) = match read_integer_span(buf, pos, tbs_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::InvalidSerial),
+    };
+    pos = p_after_serial;
+
+    // 1c. signature AlgorithmIdentifier
+    let (tbs_sig_alg, p_after_sigalg) = match parse_sig_alg_id(buf, pos, tbs_end, 2) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    pos = p_after_sigalg;
+
+    // 1d. issuer Name (must be non-empty per RFC 5280 Section 4.1.2.4)
+    let (issuer_span, p_after_issuer) = match parse_name(buf, pos, tbs_end, true, 2) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    pos = p_after_issuer;
+
+    // 1e. validity Validity
+    let (not_before_abs, not_after_abs, p_after_val) = match parse_validity(buf, pos, tbs_end, 2) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    pos = p_after_val;
+
+    // 1f. subject Name (may be empty if critical SAN is present)
+    let (subject_span, p_after_subj) = match parse_name(buf, pos, tbs_end, false, 2) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    pos = p_after_subj;
+
+    // 1g. subjectPublicKeyInfo SubjectPublicKeyInfo
+    let (spki_alg, public_key, p_after_spki) = match parse_spki(buf, pos, tbs_end, 2) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    pos = p_after_spki;
+
+    // 1h. Optional issuerUniqueID [1] IMPLICIT BIT STRING (v2/v3 only)
+    if pos < tbs_end && buf[pos] == TAG_CONTEXT_PRIMITIVE_1 {
+        if version == 0 {
+            return Err(X509Error::InvalidUniqueId);
+        }
+        let uid1 = match read_tagged_tlv(buf, pos, tbs_end, TAG_CONTEXT_PRIMITIVE_1) {
+            Ok(t) => t,
+            Err(_) => return Err(X509Error::InvalidUniqueId),
+        };
+        if x509_der::validate_bit_string_bytes(buf, uid1.value_start, uid1.value_end).is_err() {
+            return Err(X509Error::InvalidUniqueId);
+        }
+        pos = uid1.value_end;
+    }
+
+    // 1i. Optional subjectUniqueID [2] IMPLICIT BIT STRING (v2/v3 only)
+    if pos < tbs_end && buf[pos] == TAG_CONTEXT_PRIMITIVE_2 {
+        if version == 0 {
+            return Err(X509Error::InvalidUniqueId);
+        }
+        let uid2 = match read_tagged_tlv(buf, pos, tbs_end, TAG_CONTEXT_PRIMITIVE_2) {
+            Ok(t) => t,
+            Err(_) => return Err(X509Error::InvalidUniqueId),
+        };
+        if x509_der::validate_bit_string_bytes(buf, uid2.value_start, uid2.value_end).is_err() {
+            return Err(X509Error::InvalidUniqueId);
+        }
+        pos = uid2.value_end;
+    }
+
+    // 1j. Optional extensions [3] EXPLICIT Extensions (v3 only)
+    let mut basic_constraints = BasicConstraints {
+        present: false,
+        critical: false,
+        is_ca: false,
+        has_path_len: false,
+        path_len: 0,
+    };
+    let mut key_usage = KeyUsage {
+        present: false,
+        critical: false,
+        bits: 0,
+    };
+    let mut san = SubjectAltName {
+        present: false,
+        critical: false,
+        entries_span: Span { start: 0, end: 0 },
+        count: 0,
+        dns_count: 0,
+        ip_count: 0,
+    };
+    let mut extension_count: usize = 0;
+    let mut has_unknown_critical_ext = false;
+
+    if pos < tbs_end {
+        if buf[pos] != TAG_CONTEXT_CONSTRUCTED_3 {
+            return Err(X509Error::MalformedDer);
+        }
+        if version != 2 {
+            return Err(X509Error::ExtensionsNotAllowed);
+        }
+        let (parsed_ext, p_after_ext) = match parse_extensions(buf, pos, tbs_end, 2) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        basic_constraints = parsed_ext.basic_constraints;
+        key_usage = parsed_ext.key_usage;
+        san = parsed_ext.san;
+        extension_count = parsed_ext.count;
+        has_unknown_critical_ext = parsed_ext.has_unknown_critical;
+        pos = p_after_ext;
+    }
+
+    if pos != tbs_end {
+        return Err(X509Error::TrailingBytes);
+    }
+
+    // 2. Outer signatureAlgorithm MUST match tbsCertificate.signature
+    let (outer_sig_alg, p_after_outer_alg) =
+        match parse_sig_alg_id(buf, tbs_tlv.value_end, cert_seq.value_end, 1) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+    if outer_sig_alg != tbs_sig_alg {
+        return Err(X509Error::AlgorithmMismatch);
+    }
+
+    // 3. signatureValue BIT STRING (64-byte Ed25519 signature, 0 unused bits)
+    let sig_bs = match read_bit_string(buf, p_after_outer_alg, cert_seq.value_end) {
+        Ok(v) => v,
+        Err(_) => return Err(X509Error::InvalidSignatureEncoding),
+    };
+    if sig_bs.next_pos != cert_seq.value_end {
+        return Err(X509Error::TrailingBytes);
+    }
+    if sig_bs.unused_bits != 0 || sig_bs.data_end - sig_bs.data_start != 64 {
+        return Err(X509Error::InvalidSignatureEncoding);
+    }
+    let mut signature = [0u8; 64];
+    let mut i: usize = 0;
+    'copy_sig: while i < 64 {
+        signature[i] = buf[sig_bs.data_start + i];
+        i += 1;
+    }
+
+    Ok(Certificate {
+        tbs_span,
+        version,
+        serial_span,
+        sig_alg: outer_sig_alg,
+        issuer_span,
+        not_before_abs,
+        not_after_abs,
+        subject_span,
+        spki_alg,
+        public_key,
+        basic_constraints,
+        key_usage,
+        san,
+        extension_count,
+        has_unknown_critical_ext,
+        signature,
+    })
+}
+
+#[inline]
+fn ascii_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn ascii_eq_ci(buf: &[u8], start: usize, end: usize, target: &[u8]) -> bool
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    let n = end - start;
+    if n != target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'cmp_ci: while i < n {
+        if ascii_lower(buf[start + i]) != ascii_lower(target[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checks whether a parsed certificate's SubjectAltName contains a matching `dNSName`
+/// (case-insensitive exact match or single-label left-most wildcard `*.domain`).
+pub fn san_contains_dns(cert_der: &[u8], cert: &Certificate, hostname: &[u8]) -> bool
+    requires {
+        (cert.now.san.entries_span.start ≤ cert.now.san.entries_span.end)
+        × (cert.now.san.entries_span.end ≤ length cert_der.now)
+    }
+{
+    if !cert.san.present || hostname.len() == 0 {
+        return false;
+    }
+    let mut pos = cert.san.entries_span.start;
+    let end = cert.san.entries_span.end;
+    'scan_san: while pos < end {
+        let gn = match read_tlv(cert_der, pos, end) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        if gn.tag == TAG_CONTEXT_PRIMITIVE_2 {
+            let pat_len = gn.value_end - gn.value_start;
+            if ascii_eq_ci(cert_der, gn.value_start, gn.value_end, hostname) {
+                return true;
+            }
+            // Leftmost single-label wildcard `*.example.com`
+            if pat_len >= 3
+                && cert_der[gn.value_start] == b'*'
+                && cert_der[gn.value_start + 1] == b'.'
+            {
+                let suffix_start = gn.value_start + 1;
+                let suffix_len = gn.value_end - suffix_start;
+                let hlen = hostname.len();
+                if hlen > suffix_len {
+                    let prefix_len = hlen - suffix_len;
+                    // Prefix must be a single non-empty label with no '.'
+                    let mut valid_label = true;
+                    let mut j: usize = 0;
+                    'check_label: while j < prefix_len {
+                        if hostname[j] == b'.' {
+                            valid_label = false;
+                        }
+                        j += 1;
+                    }
+                    if valid_label
+                        && ascii_eq_ci(cert_der, suffix_start, gn.value_end, &hostname[prefix_len..hlen])
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        pos = gn.value_end;
+    }
+    false
+}
+
+#[test]
+#[partial]
+fn test_parse_minimal_v3_ed25519_cert_and_reject_malformed() {
+    let mut cn_atv = [0u8; 32];
+    let p0 = match x509_der::write_oid(OID_ATTR_COMMON_NAME.as_slice(), &mut cn_atv, 0) { Ok(n) => n, Err(_) => return };
+    let p = match x509_der::write_tlv(x509_der::TAG_UTF8_STRING, b"test.example", &mut cn_atv, p0) { Ok(n) => n, Err(_) => return };
+    let mut atv_seq = [0u8; 40];
+    let atv_len = match x509_der::write_tlv(TAG_SEQUENCE, &cn_atv[0..p], &mut atv_seq, 0) { Ok(n) => n, Err(_) => return };
+    let mut rdn_set = [0u8; 48];
+    let rdn_len = match x509_der::write_tlv(TAG_SET, &atv_seq[0..atv_len], &mut rdn_set, 0) { Ok(n) => n, Err(_) => return };
+    let mut name_der = [0u8; 56];
+    let name_len = match x509_der::write_tlv(TAG_SEQUENCE, &rdn_set[0..rdn_len], &mut name_der, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut oid_buf = [0u8; 8];
+    let oid_len = match x509_der::write_oid(OID_ED25519.as_slice(), &mut oid_buf, 0) { Ok(n) => n, Err(_) => return };
+    let mut alg_der = [0u8; 16];
+    let alg_len = match x509_der::write_tlv(TAG_SEQUENCE, &oid_buf[0..oid_len], &mut alg_der, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut val_inner = [0u8; 40];
+    let vp0 = match x509_der::write_tlv(x509_der::TAG_UTC_TIME, b"260101000000Z", &mut val_inner, 0) { Ok(n) => n, Err(_) => return };
+    let vp = match x509_der::write_tlv(x509_der::TAG_UTC_TIME, b"270101000000Z", &mut val_inner, vp0) { Ok(n) => n, Err(_) => return };
+    let mut val_der = [0u8; 48];
+    let val_len = match x509_der::write_tlv(TAG_SEQUENCE, &val_inner[0..vp], &mut val_der, 0) { Ok(n) => n, Err(_) => return };
+
+    let pk = [0x42u8; 32];
+    let mut spki_inner = [0u8; 64];
+    let sp0 = match x509_der::write_raw(&alg_der[0..alg_len], &mut spki_inner, 0) { Ok(n) => n, Err(_) => return };
+    let sp = match x509_der::write_bit_string_aligned(&pk, &mut spki_inner, sp0) { Ok(n) => n, Err(_) => return };
+    let mut spki_der = [0u8; 72];
+    let spki_len = match x509_der::write_tlv(TAG_SEQUENCE, &spki_inner[0..sp], &mut spki_der, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut bc_inner = [0u8; 16];
+    let bp0 = match x509_der::write_boolean(true, &mut bc_inner, 0) { Ok(n) => n, Err(_) => return };
+    let bp = match x509_der::write_integer_u64(1, &mut bc_inner, bp0) { Ok(n) => n, Err(_) => return };
+    let mut bc_val = [0u8; 24];
+    let bc_val_len = match x509_der::write_tlv(TAG_SEQUENCE, &bc_inner[0..bp], &mut bc_val, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut ext1_in = [0u8; 48];
+    let e1p0 = match x509_der::write_oid(OID_EXT_BASIC_CONSTRAINTS.as_slice(), &mut ext1_in, 0) { Ok(n) => n, Err(_) => return };
+    let e1p1 = match x509_der::write_boolean(true, &mut ext1_in, e1p0) { Ok(n) => n, Err(_) => return };
+    let e1p = match x509_der::write_octet_string(&bc_val[0..bc_val_len], &mut ext1_in, e1p1) { Ok(n) => n, Err(_) => return };
+    let mut ext1 = [0u8; 56];
+    let ext1_len = match x509_der::write_tlv(TAG_SEQUENCE, &ext1_in[0..e1p], &mut ext1, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut san_val_in = [0u8; 32];
+    let svp = match x509_der::write_tlv(TAG_CONTEXT_PRIMITIVE_2, b"*.example.com", &mut san_val_in, 0) { Ok(n) => n, Err(_) => return };
+    let mut san_val = [0u8; 40];
+    let san_val_len = match x509_der::write_tlv(TAG_SEQUENCE, &san_val_in[0..svp], &mut san_val, 0) { Ok(n) => n, Err(_) => return };
+    let mut ext2_in = [0u8; 64];
+    let e2p0 = match x509_der::write_oid(OID_EXT_SUBJECT_ALT_NAME.as_slice(), &mut ext2_in, 0) { Ok(n) => n, Err(_) => return };
+    let e2p = match x509_der::write_octet_string(&san_val[0..san_val_len], &mut ext2_in, e2p0) { Ok(n) => n, Err(_) => return };
+    let mut ext2 = [0u8; 72];
+    let ext2_len = match x509_der::write_tlv(TAG_SEQUENCE, &ext2_in[0..e2p], &mut ext2, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut exts_body = [0u8; 160];
+    let ep0 = match x509_der::write_raw(&ext1[0..ext1_len], &mut exts_body, 0) { Ok(n) => n, Err(_) => return };
+    let ep = match x509_der::write_raw(&ext2[0..ext2_len], &mut exts_body, ep0) { Ok(n) => n, Err(_) => return };
+    let mut exts_seq = [0u8; 180];
+    let exts_seq_len = match x509_der::write_tlv(TAG_SEQUENCE, &exts_body[0..ep], &mut exts_seq, 0) { Ok(n) => n, Err(_) => return };
+    let mut exts_tag = [0u8; 190];
+    let exts_tag_len = match x509_der::write_tlv(TAG_CONTEXT_CONSTRUCTED_3, &exts_seq[0..exts_seq_len], &mut exts_tag, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut ver_int = [0u8; 8];
+    let ver_int_len = match x509_der::write_integer_u64(2, &mut ver_int, 0) { Ok(n) => n, Err(_) => return };
+    let mut ver_tag = [0u8; 16];
+    let ver_tag_len = match x509_der::write_tlv(TAG_CONTEXT_CONSTRUCTED_0, &ver_int[0..ver_int_len], &mut ver_tag, 0) { Ok(n) => n, Err(_) => return };
+
+    let mut tbs_in = [0u8; 512];
+    let tp0 = match x509_der::write_raw(&ver_tag[0..ver_tag_len], &mut tbs_in, 0) { Ok(n) => n, Err(_) => return };
+    let tp1 = match x509_der::write_integer_u64(1001, &mut tbs_in, tp0) { Ok(n) => n, Err(_) => return };
+    let tp2 = match x509_der::write_raw(&alg_der[0..alg_len], &mut tbs_in, tp1) { Ok(n) => n, Err(_) => return };
+    let tp3 = match x509_der::write_raw(&name_der[0..name_len], &mut tbs_in, tp2) { Ok(n) => n, Err(_) => return };
+    let tp4 = match x509_der::write_raw(&val_der[0..val_len], &mut tbs_in, tp3) { Ok(n) => n, Err(_) => return };
+    let tp5 = match x509_der::write_raw(&name_der[0..name_len], &mut tbs_in, tp4) { Ok(n) => n, Err(_) => return };
+    let tp6 = match x509_der::write_raw(&spki_der[0..spki_len], &mut tbs_in, tp5) { Ok(n) => n, Err(_) => return };
+    let tp7 = match x509_der::write_raw(&exts_tag[0..exts_tag_len], &mut tbs_in, tp6) { Ok(n) => n, Err(_) => return };
+
+    let mut tbs_der = [0u8; 540];
+    let tbs_len = match x509_der::write_tlv(TAG_SEQUENCE, &tbs_in[0..tp7], &mut tbs_der, 0) { Ok(n) => n, Err(_) => return };
+
+    let sig = [0x99u8; 64];
+    let mut cert_in = [0u8; 640];
+    let cp0 = match x509_der::write_raw(&tbs_der[0..tbs_len], &mut cert_in, 0) { Ok(n) => n, Err(_) => return };
+    let cp1 = match x509_der::write_raw(&alg_der[0..alg_len], &mut cert_in, cp0) { Ok(n) => n, Err(_) => return };
+    let cp2 = match x509_der::write_bit_string_aligned(&sig, &mut cert_in, cp1) { Ok(n) => n, Err(_) => return };
+
+    let mut cert_der = [0u8; 680];
+    let cert_len = match x509_der::write_tlv(TAG_SEQUENCE, &cert_in[0..cp2], &mut cert_der, 0) { Ok(n) => n, Err(_) => return };
+
+    let parsed = match parse_certificate(&cert_der[0..cert_len]) {
+        Ok(c) => c,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    assert!(parsed.version == 2);
+    assert!(parsed.spki_alg == PublicKeyAlg::Ed25519);
+    assert!(parsed.public_key == pk);
+    assert!(parsed.signature == sig);
+    assert!(parsed.basic_constraints.present && parsed.basic_constraints.is_ca);
+    assert!(parsed.basic_constraints.has_path_len && parsed.basic_constraints.path_len == 1);
+    assert!(parsed.san.present && parsed.san.dns_count == 1);
+    assert!(!parsed.has_unknown_critical_ext);
+    assert!(san_contains_dns(&cert_der[0..cert_len], &parsed, b"api.example.com"));
+    assert!(!san_contains_dns(&cert_der[0..cert_len], &parsed, b"a.b.example.com"));
+    assert!(!san_contains_dns(&cert_der[0..cert_len], &parsed, b"example.com"));
+
+    // Trailing byte must be rejected
+    if cert_len < 680 {
+        cert_der[cert_len] = 0x00;
+        assert!(parse_certificate(&cert_der[0..(cert_len + 1)]) == Err(X509Error::TrailingBytes));
+    }
+
+    let fp256 = fingerprint_sha256(&cert_der[0..cert_len]);
+    let fp512 = fingerprint_sha512(&cert_der[0..cert_len]);
+    assert!(fp256 == fingerprint_sha256(&cert_der[0..cert_len]));
+    assert!(fp512 == fingerprint_sha512(&cert_der[0..cert_len]));
+}
