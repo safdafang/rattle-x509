@@ -1,0 +1,92 @@
+-- Formal fail-closed verification specifications and theorems for RFC 5280 certificate validation.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.x509_der.specs use MAX_UNIX_TIMESTAMP, UNIX_EPOCH_OFFSET
+from std.Bool use Bool, false, true
+from std.Path use ◌≡◌
+
+-- Valid time window check at Unix timestamp `now_unix` against certificate `[not_before_abs, not_after_abs]`.
+abbrev pub ValidAtTime : ℕ → ℕ → ℕ → Type 0
+ValidAtTime not_before_abs not_after_abs now_unix =
+    (now_unix ≤ MAX_UNIX_TIMESTAMP)
+    × (not_before_abs ≤ UNIX_EPOCH_OFFSET + now_unix)
+    × (UNIX_EPOCH_OFFSET + now_unix ≤ not_after_abs)
+
+-- Valid issuer CA policy constraints for signing a path with `remaining_ca_certs` intermediate CAs below.
+abbrev pub ValidIssuerPolicy : Bool → Bool → Bool → Bool → ℕ → Bool → Bool → ℕ → Type 0
+ValidIssuerPolicy unknown_crit bc_present is_ca has_pl path_len ku_present has_key_cert_sign remaining_ca =
+    (unknown_crit ≡ false)
+    × (bc_present ≡ true)
+    × (is_ca ≡ true)
+    × (has_pl ≡ true → remaining_ca ≤ path_len)
+    × (ku_present ≡ true → has_key_cert_sign ≡ true)
+
+-- Complete fail-closed verification predicate for a single issuer -> child link.
+abbrev pub LinkVerified : Bool → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Bool → Bool → ℕ → Bool → Bool → ℕ → Bool → Type 0
+LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok =
+    (child_unk_crit ≡ false)
+    × ValidAtTime c_nb c_na now_unix
+    × ValidAtTime i_nb i_na now_unix
+    × ValidIssuerPolicy iss_unk_crit bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca
+    × (sig_ok ≡ true)
+
+-- Fail-closed theorem 1: an unknown critical extension on the child certificate makes LinkVerified impossible.
+pub fail_closed_unknown_critical_ext :
+    (child_unk_crit iss_unk_crit : Bool) (c_nb c_na i_nb i_na now_unix : ℕ)
+    (bc_pres is_ca has_pl : Bool) (pl : ℕ) (ku_pres has_kcs : Bool) (rem_ca : ℕ) (sig_ok : Bool)
+    → LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok
+    → child_unk_crit ≡ true
+    → ⊥
+fail_closed_unknown_critical_ext child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok hv hcrit =
+    grind only (hv.0, hcrit)
+
+-- Fail-closed theorem 2: an expired certificate (`not_after_abs < now_abs`) makes LinkVerified impossible.
+pub fail_closed_expired :
+    (child_unk_crit iss_unk_crit : Bool) (c_nb c_na i_nb i_na now_unix : ℕ)
+    (bc_pres is_ca has_pl : Bool) (pl : ℕ) (ku_pres has_kcs : Bool) (rem_ca : ℕ) (sig_ok : Bool)
+    → LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok
+    → c_na < UNIX_EPOCH_OFFSET + now_unix
+    → ⊥
+fail_closed_expired child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok hv hexp =
+    omega only (hv.1.2, hexp)
+
+-- Fail-closed theorem 3: a not-yet-valid certificate (`now_abs < not_before_abs`) makes LinkVerified impossible.
+pub fail_closed_not_yet_valid :
+    (child_unk_crit iss_unk_crit : Bool) (c_nb c_na i_nb i_na now_unix : ℕ)
+    (bc_pres is_ca has_pl : Bool) (pl : ℕ) (ku_pres has_kcs : Bool) (rem_ca : ℕ) (sig_ok : Bool)
+    → LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok
+    → UNIX_EPOCH_OFFSET + now_unix < c_nb
+    → ⊥
+fail_closed_not_yet_valid child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok hv hnyv =
+    omega only (hv.1.1, hnyv)
+
+-- Fail-closed theorem 4: a non-CA issuer (`is_ca == false`) makes LinkVerified impossible.
+pub fail_closed_non_ca_issuer :
+    (child_unk_crit iss_unk_crit : Bool) (c_nb c_na i_nb i_na now_unix : ℕ)
+    (bc_pres is_ca has_pl : Bool) (pl : ℕ) (ku_pres has_kcs : Bool) (rem_ca : ℕ) (sig_ok : Bool)
+    → LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok
+    → is_ca ≡ false
+    → ⊥
+fail_closed_non_ca_issuer child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok hv hca =
+    grind only (hv.3.2, hca)
+
+-- Fail-closed theorem 5: violating `pathLenConstraint` (`path_len < remaining_ca`) makes LinkVerified impossible.
+pub fail_closed_path_len :
+    (child_unk_crit iss_unk_crit : Bool) (c_nb c_na i_nb i_na now_unix : ℕ)
+    (bc_pres is_ca has_pl : Bool) (pl : ℕ) (ku_pres has_kcs : Bool) (rem_ca : ℕ) (sig_ok : Bool)
+    → LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok
+    → has_pl ≡ true
+    → pl < rem_ca
+    → ⊥
+fail_closed_path_len child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok hv hpl hgt =
+    omega only (hv.3.3 hpl, hgt)
+
+-- Fail-closed theorem 6: a rejected Ed25519 signature (`sig_ok == false`) makes LinkVerified impossible.
+pub fail_closed_invalid_signature :
+    (child_unk_crit iss_unk_crit : Bool) (c_nb c_na i_nb i_na now_unix : ℕ)
+    (bc_pres is_ca has_pl : Bool) (pl : ℕ) (ku_pres has_kcs : Bool) (rem_ca : ℕ) (sig_ok : Bool)
+    → LinkVerified child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok
+    → sig_ok ≡ false
+    → ⊥
+fail_closed_invalid_signature child_unk_crit iss_unk_crit c_nb c_na i_nb i_na now_unix bc_pres is_ca has_pl pl ku_pres has_kcs rem_ca sig_ok hv hbad =
+    grind only (hv.4, hbad)

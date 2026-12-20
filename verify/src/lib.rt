@@ -1,0 +1,558 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified fail-closed RFC 5280 X.509 v3 certificate and chain validator
+//! backed by strict Ed25519 signature verification (`rattle-crypto`).
+
+ghost { from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌ };
+ghost { from native.List use length };
+ghost { from std.Bool use false, true };
+
+use crypto_ct::ct_eq;
+use crypto_ed25519::verify_strict;
+use x509_cert::{
+    Certificate, KU_KEY_CERT_SIGN, PublicKeyAlg, parse_certificate, san_contains_dns,
+};
+use x509_der::unix_to_abs;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum VerifyError {
+    ParseError,
+    UnknownCriticalExtension,
+    InvalidTimestamp,
+    CertNotYetValid,
+    CertExpired,
+    IssuerMismatch,
+    IssuerNotCa,
+    IssuerMissingKeyCertSign,
+    PathLenConstraintViolated,
+    IssuerKeyNotEd25519,
+    InvalidSignature,
+    HostnameMismatch,
+}
+
+/// Checks certificate validity `[notBefore, notAfter]` against an explicit Unix timestamp
+/// (seconds since 1970-01-01T00:00:00Z, no ambient system clock).
+pub fn verify_validity(cert: &Certificate, now_unix: u64) -> Result<(), VerifyError>
+    ensures fail_closed {
+        elim result [
+            Ok _ ↦ specs.ValidAtTime cert.now.not_before_abs cert.now.not_after_abs now_unix
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let now_abs = match unix_to_abs(now_unix) {
+        Ok(t) => t,
+        Err(_) => return Err(VerifyError::InvalidTimestamp),
+    };
+    if now_abs < cert.not_before_abs {
+        return Err(VerifyError::CertNotYetValid);
+    }
+    if now_abs > cert.not_after_abs {
+        return Err(VerifyError::CertExpired);
+    }
+    Ok(())
+}
+
+/// Checks issuer CA policy (RFC 5280 Sections 4.2, 4.2.1.3, 4.2.1.9):
+/// - no unknown critical extensions,
+/// - BasicConstraints present with `cA = TRUE`,
+/// - KeyUsage (if present) asserts `keyCertSign`,
+/// - `pathLenConstraint` (if present) `>= remaining_ca_certs`,
+/// - SubjectPublicKeyInfo algorithm is Ed25519.
+pub fn verify_issuer_policy(
+    issuer: &Certificate,
+    remaining_ca_certs: u32,
+) -> Result<(), VerifyError>
+    ensures fail_closed {
+        elim result [
+            Ok _ ↦
+                (issuer.now.has_unknown_critical_ext ≡ false)
+                × (issuer.now.basic_constraints.present ≡ true)
+                × (issuer.now.basic_constraints.is_ca ≡ true)
+                × (issuer.now.basic_constraints.has_path_len ≡ true → remaining_ca_certs ≤ issuer.now.basic_constraints.path_len)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if issuer.has_unknown_critical_ext {
+        return Err(VerifyError::UnknownCriticalExtension);
+    }
+    if !issuer.basic_constraints.present || !issuer.basic_constraints.is_ca {
+        return Err(VerifyError::IssuerNotCa);
+    }
+    if issuer.key_usage.present && (issuer.key_usage.bits & KU_KEY_CERT_SIGN) == 0 {
+        return Err(VerifyError::IssuerMissingKeyCertSign);
+    }
+    if issuer.basic_constraints.has_path_len && remaining_ca_certs > issuer.basic_constraints.path_len {
+        return Err(VerifyError::PathLenConstraintViolated);
+    }
+    match issuer.spki_alg {
+        PublicKeyAlg::Ed25519 => Ok(()),
+        PublicKeyAlg::X25519 => Err(VerifyError::IssuerKeyNotEd25519),
+    }
+}
+
+/// Fail-closed gate converting a cryptographic signature check result into `Result`.
+#[inline]
+pub fn require_valid_signature(sig_ok: bool) -> Result<(), VerifyError>
+    ensures exact {
+        elim result [
+            Ok _ ↦ sig_ok ≡ true
+          | Err _ ↦ sig_ok ≡ false
+        ]
+    }
+{
+    if sig_ok {
+        Ok(())
+    } else {
+        Err(VerifyError::InvalidSignature)
+    }
+}
+
+/// Verifies a certificate's Ed25519 signature over its exact `TBSCertificate` DER bytes
+/// using strict RFC 8032 verification (`verify_strict`: canonical `S < L`, torsion check).
+pub fn verify_cert_signature(
+    cert_der: &[u8],
+    cert: &Certificate,
+    issuer_pk: &[u8; 32],
+) -> Result<(), VerifyError>
+    requires {
+        (cert.now.tbs_span.start < cert.now.tbs_span.end)
+        × (cert.now.tbs_span.end ≤ length cert_der.now)
+    }
+{
+    let tbs = &cert_der[cert.tbs_span.start..cert.tbs_span.end];
+    require_valid_signature(verify_strict(issuer_pk, tbs, &cert.signature))
+}
+
+/// Verifies a single issuer -> child link in an X.509 v3 certification path.
+/// Enforces fail-closed rejection on unknown critical extensions, expired or not-yet-valid
+/// timestamps, issuer/subject mismatch, non-CA issuer, missing `keyCertSign`, exceeded
+/// `pathLenConstraint`, non-Ed25519 issuer key, or invalid Ed25519 signature.
+pub fn verify_cert_issued_by(
+    child_der: &[u8],
+    child: &Certificate,
+    issuer_der: &[u8],
+    issuer: &Certificate,
+    now_unix: u64,
+    remaining_ca_certs: u32,
+) -> Result<(), VerifyError>
+    requires {
+        (child.now.tbs_span.start < child.now.tbs_span.end)
+        × (child.now.tbs_span.end ≤ length child_der.now)
+        × (child.now.issuer_span.start < child.now.issuer_span.end)
+        × (child.now.issuer_span.end ≤ length child_der.now)
+        × (issuer.now.subject_span.start < issuer.now.subject_span.end)
+        × (issuer.now.subject_span.end ≤ length issuer_der.now)
+    }
+    ensures fail_closed {
+        elim result [
+            Ok _ ↦
+                (child.now.has_unknown_critical_ext ≡ false)
+                × (issuer.now.has_unknown_critical_ext ≡ false)
+                × specs.ValidAtTime child.now.not_before_abs child.now.not_after_abs now_unix
+                × specs.ValidAtTime issuer.now.not_before_abs issuer.now.not_after_abs now_unix
+                × (issuer.now.basic_constraints.present ≡ true)
+                × (issuer.now.basic_constraints.is_ca ≡ true)
+                × (issuer.now.basic_constraints.has_path_len ≡ true → remaining_ca_certs ≤ issuer.now.basic_constraints.path_len)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if child.has_unknown_critical_ext {
+        return Err(VerifyError::UnknownCriticalExtension);
+    }
+    match verify_validity(child, now_unix) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    match verify_validity(issuer, now_unix) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    match verify_issuer_policy(issuer, remaining_ca_certs) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    let child_issuer = &child_der[child.issuer_span.start..child.issuer_span.end];
+    let issuer_subject = &issuer_der[issuer.subject_span.start..issuer.subject_span.end];
+    if !ct_eq(child_issuer, issuer_subject) {
+        return Err(VerifyError::IssuerMismatch);
+    }
+    verify_cert_signature(child_der, child, &issuer.public_key)
+}
+
+/// Parses and verifies a self-signed Ed25519 root CA certificate at `now_unix`.
+pub fn verify_root(root_der: &[u8], now_unix: u64) -> Result<Certificate, VerifyError>
+    ensures fail_closed {
+        elim result [
+            Ok root ↦
+                (root.has_unknown_critical_ext ≡ false)
+                × specs.ValidAtTime root.not_before_abs root.not_after_abs now_unix
+                × (root.basic_constraints.present ≡ true)
+                × (root.basic_constraints.is_ca ≡ true)
+                × (root.tbs_span.start < root.tbs_span.end)
+                × (root.tbs_span.end ≤ length root_der.now)
+                × (root.subject_span.start < root.subject_span.end)
+                × (root.subject_span.end ≤ length root_der.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let root = match parse_certificate(root_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(root_der, &root, root_der, &root, now_unix, 0) {
+        Ok(()) => Ok(root),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies a 2-certificate chain (`leaf -> root`) at explicit Unix timestamp `now_unix`.
+pub fn verify_chain_2(
+    leaf_der: &[u8],
+    root_der: &[u8],
+    now_unix: u64,
+) -> Result<Certificate, VerifyError>
+    ensures fail_closed {
+        elim result [
+            Ok leaf ↦
+                (leaf.has_unknown_critical_ext ≡ false)
+                × specs.ValidAtTime leaf.not_before_abs leaf.not_after_abs now_unix
+                × (leaf.san.entries_span.start ≤ leaf.san.entries_span.end)
+                × (leaf.san.entries_span.end ≤ length leaf_der.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let root = match verify_root(root_der, now_unix) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    let leaf = match parse_certificate(leaf_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(leaf_der, &leaf, root_der, &root, now_unix, 0) {
+        Ok(()) => Ok(leaf),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies a 3-certificate chain (`leaf -> intermediate -> root`) at explicit Unix timestamp `now_unix`.
+pub fn verify_chain_3(
+    leaf_der: &[u8],
+    intermediate_der: &[u8],
+    root_der: &[u8],
+    now_unix: u64,
+) -> Result<Certificate, VerifyError>
+    ensures fail_closed {
+        elim result [
+            Ok leaf ↦
+                (leaf.has_unknown_critical_ext ≡ false)
+                × specs.ValidAtTime leaf.not_before_abs leaf.not_after_abs now_unix
+                × (leaf.san.entries_span.start ≤ leaf.san.entries_span.end)
+                × (leaf.san.entries_span.end ≤ length leaf_der.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let root = match verify_root(root_der, now_unix) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    let inter = match parse_certificate(intermediate_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(intermediate_der, &inter, root_der, &root, now_unix, 1) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    let leaf = match parse_certificate(leaf_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(leaf_der, &leaf, intermediate_der, &inter, now_unix, 0) {
+        Ok(()) => Ok(leaf),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies a 4-certificate chain (`leaf -> inter2 -> inter1 -> root`) at explicit Unix timestamp `now_unix`.
+pub fn verify_chain_4(
+    leaf_der: &[u8],
+    inter2_der: &[u8],
+    inter1_der: &[u8],
+    root_der: &[u8],
+    now_unix: u64,
+) -> Result<Certificate, VerifyError>
+    ensures fail_closed {
+        elim result [
+            Ok leaf ↦
+                (leaf.has_unknown_critical_ext ≡ false)
+                × specs.ValidAtTime leaf.not_before_abs leaf.not_after_abs now_unix
+                × (leaf.san.entries_span.start ≤ leaf.san.entries_span.end)
+                × (leaf.san.entries_span.end ≤ length leaf_der.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let root = match verify_root(root_der, now_unix) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    let inter1 = match parse_certificate(inter1_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(inter1_der, &inter1, root_der, &root, now_unix, 2) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    let inter2 = match parse_certificate(inter2_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(inter2_der, &inter2, inter1_der, &inter1, now_unix, 1) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    let leaf = match parse_certificate(leaf_der) {
+        Ok(c) => c,
+        Err(_) => return Err(VerifyError::ParseError),
+    };
+    match verify_cert_issued_by(leaf_der, &leaf, inter2_der, &inter2, now_unix, 0) {
+        Ok(()) => Ok(leaf),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies a 3-certificate chain (`leaf -> intermediate -> root`) and checks that the leaf's
+/// SubjectAltName matches `hostname`.
+pub fn verify_chain_3_for_dns(
+    leaf_der: &[u8],
+    intermediate_der: &[u8],
+    root_der: &[u8],
+    now_unix: u64,
+    hostname: &[u8],
+) -> Result<Certificate, VerifyError> {
+    let leaf = match verify_chain_3(leaf_der, intermediate_der, root_der, now_unix) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+    if !san_contains_dns(leaf_der, &leaf, hostname) {
+        return Err(VerifyError::HostnameMismatch);
+    }
+    Ok(leaf)
+}
+
+#[cfg(test)]
+#[partial]
+fn build_signed_cert(
+    issuer_cn: &[u8],
+    subject_cn: &[u8],
+    serial: u64,
+    not_before_utc: &[u8],
+    not_after_utc: &[u8],
+    subject_pk: &[u8; 32],
+    issuer_seed: &[u8; 32],
+    is_ca: bool,
+    has_path_len: bool,
+    path_len: u64,
+    add_unknown_crit: bool,
+    dns_san: &[u8],
+    out: &mut [u8],
+) -> usize {
+    let mut i_atv = [0u8; 64];
+    let ip0 = match x509_der::write_oid(x509_cert::OID_ATTR_COMMON_NAME.as_slice(), &mut i_atv, 0) { Ok(n) => n, Err(_) => return 0 };
+    let ip1 = match x509_der::write_tlv(x509_der::TAG_UTF8_STRING, issuer_cn, &mut i_atv, ip0) { Ok(n) => n, Err(_) => return 0 };
+    let mut i_seq = [0u8; 72];
+    let il1 = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &i_atv[0..ip1], &mut i_seq, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut i_set = [0u8; 80];
+    let il2 = match x509_der::write_tlv(x509_der::TAG_SET, &i_seq[0..il1], &mut i_set, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut issuer_der = [0u8; 88];
+    let issuer_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &i_set[0..il2], &mut issuer_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut s_atv = [0u8; 64];
+    let sp0 = match x509_der::write_oid(x509_cert::OID_ATTR_COMMON_NAME.as_slice(), &mut s_atv, 0) { Ok(n) => n, Err(_) => return 0 };
+    let sp1 = match x509_der::write_tlv(x509_der::TAG_UTF8_STRING, subject_cn, &mut s_atv, sp0) { Ok(n) => n, Err(_) => return 0 };
+    let mut s_seq = [0u8; 72];
+    let sl1 = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &s_atv[0..sp1], &mut s_seq, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut s_set = [0u8; 80];
+    let sl2 = match x509_der::write_tlv(x509_der::TAG_SET, &s_seq[0..sl1], &mut s_set, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut subject_der = [0u8; 88];
+    let subject_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &s_set[0..sl2], &mut subject_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut oid_buf = [0u8; 8];
+    let oid_len = match x509_der::write_oid(x509_cert::OID_ED25519.as_slice(), &mut oid_buf, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut alg_der = [0u8; 16];
+    let alg_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &oid_buf[0..oid_len], &mut alg_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut val_in = [0u8; 48];
+    let vp0 = match x509_der::write_tlv(x509_der::TAG_UTC_TIME, not_before_utc, &mut val_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let vp1 = match x509_der::write_tlv(x509_der::TAG_UTC_TIME, not_after_utc, &mut val_in, vp0) { Ok(n) => n, Err(_) => return 0 };
+    let mut val_der = [0u8; 56];
+    let val_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &val_in[0..vp1], &mut val_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut spki_in = [0u8; 64];
+    let kp0 = match x509_der::write_raw(&alg_der[0..alg_len], &mut spki_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let kp1 = match x509_der::write_bit_string_aligned(subject_pk.as_slice(), &mut spki_in, kp0) { Ok(n) => n, Err(_) => return 0 };
+    let mut spki_der = [0u8; 72];
+    let spki_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &spki_in[0..kp1], &mut spki_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut exts_body = [0u8; 256];
+    let mut ep: usize = 0;
+
+    // BasicConstraints
+    let mut bc_in = [0u8; 16];
+    let mut bp: usize = 0;
+    if is_ca {
+        bp = match x509_der::write_boolean(true, &mut bc_in, bp) { Ok(n) => n, Err(_) => return 0 };
+        if has_path_len {
+            bp = match x509_der::write_integer_u64(path_len, &mut bc_in, bp) { Ok(n) => n, Err(_) => return 0 };
+        }
+    }
+    let mut bc_val = [0u8; 24];
+    let bc_val_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &bc_in[0..bp], &mut bc_val, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut ext1_in = [0u8; 48];
+    let e1p0 = match x509_der::write_oid(x509_cert::OID_EXT_BASIC_CONSTRAINTS.as_slice(), &mut ext1_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let e1p1 = match x509_der::write_boolean(true, &mut ext1_in, e1p0) { Ok(n) => n, Err(_) => return 0 };
+    let e1p2 = match x509_der::write_octet_string(&bc_val[0..bc_val_len], &mut ext1_in, e1p1) { Ok(n) => n, Err(_) => return 0 };
+    ep = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &ext1_in[0..e1p2], &mut exts_body, ep) { Ok(n) => n, Err(_) => return 0 };
+
+    // Optional SAN
+    if dns_san.len() > 0 {
+        let mut san_in = [0u8; 64];
+        let sv0 = match x509_der::write_tlv(x509_der::TAG_CONTEXT_PRIMITIVE_2, dns_san, &mut san_in, 0) { Ok(n) => n, Err(_) => return 0 };
+        let mut san_val = [0u8; 72];
+        let sv_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &san_in[0..sv0], &mut san_val, 0) { Ok(n) => n, Err(_) => return 0 };
+        let mut ext2_in = [0u8; 96];
+        let e2p0 = match x509_der::write_oid(x509_cert::OID_EXT_SUBJECT_ALT_NAME.as_slice(), &mut ext2_in, 0) { Ok(n) => n, Err(_) => return 0 };
+        let e2p1 = match x509_der::write_octet_string(&san_val[0..sv_len], &mut ext2_in, e2p0) { Ok(n) => n, Err(_) => return 0 };
+        ep = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &ext2_in[0..e2p1], &mut exts_body, ep) { Ok(n) => n, Err(_) => return 0 };
+    }
+
+    // Optional unknown critical extension (OID 1.3.6.1.4.1.55555.99 = 2B 06 01 04 01 83 B2 03 63)
+    if add_unknown_crit {
+        let unk_oid: [u8; 9] = [0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xB2, 0x03, 0x63];
+        let mut ext3_in = [0u8; 48];
+        let e3p0 = match x509_der::write_oid(unk_oid.as_slice(), &mut ext3_in, 0) { Ok(n) => n, Err(_) => return 0 };
+        let e3p1 = match x509_der::write_boolean(true, &mut ext3_in, e3p0) { Ok(n) => n, Err(_) => return 0 };
+        let e3p2 = match x509_der::write_octet_string(&[0x05, 0x00], &mut ext3_in, e3p1) { Ok(n) => n, Err(_) => return 0 };
+        ep = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &ext3_in[0..e3p2], &mut exts_body, ep) { Ok(n) => n, Err(_) => return 0 };
+    }
+
+    let mut exts_seq = [0u8; 272];
+    let exts_seq_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &exts_body[0..ep], &mut exts_seq, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut exts_tag = [0u8; 288];
+    let exts_tag_len = match x509_der::write_tlv(x509_der::TAG_CONTEXT_CONSTRUCTED_3, &exts_seq[0..exts_seq_len], &mut exts_tag, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut ver_int = [0u8; 8];
+    let ver_int_len = match x509_der::write_integer_u64(2, &mut ver_int, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut ver_tag = [0u8; 16];
+    let ver_tag_len = match x509_der::write_tlv(x509_der::TAG_CONTEXT_CONSTRUCTED_0, &ver_int[0..ver_int_len], &mut ver_tag, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut tbs_in = [0u8; 768];
+    let tp0 = match x509_der::write_raw(&ver_tag[0..ver_tag_len], &mut tbs_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let tp1 = match x509_der::write_integer_u64(serial, &mut tbs_in, tp0) { Ok(n) => n, Err(_) => return 0 };
+    let tp2 = match x509_der::write_raw(&alg_der[0..alg_len], &mut tbs_in, tp1) { Ok(n) => n, Err(_) => return 0 };
+    let tp3 = match x509_der::write_raw(&issuer_der[0..issuer_len], &mut tbs_in, tp2) { Ok(n) => n, Err(_) => return 0 };
+    let tp4 = match x509_der::write_raw(&val_der[0..val_len], &mut tbs_in, tp3) { Ok(n) => n, Err(_) => return 0 };
+    let tp5 = match x509_der::write_raw(&subject_der[0..subject_len], &mut tbs_in, tp4) { Ok(n) => n, Err(_) => return 0 };
+    let tp6 = match x509_der::write_raw(&spki_der[0..spki_len], &mut tbs_in, tp5) { Ok(n) => n, Err(_) => return 0 };
+    let tp7 = match x509_der::write_raw(&exts_tag[0..exts_tag_len], &mut tbs_in, tp6) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut tbs_der = [0u8; 800];
+    let tbs_len = match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &tbs_in[0..tp7], &mut tbs_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let sig = crypto_ed25519::sign(issuer_seed, &tbs_der[0..tbs_len]);
+
+    let mut cert_in = [0u8; 920];
+    let cp0 = match x509_der::write_raw(&tbs_der[0..tbs_len], &mut cert_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let cp1 = match x509_der::write_raw(&alg_der[0..alg_len], &mut cert_in, cp0) { Ok(n) => n, Err(_) => return 0 };
+    let cp2 = match x509_der::write_bit_string_aligned(sig.as_slice(), &mut cert_in, cp1) { Ok(n) => n, Err(_) => return 0 };
+
+    match x509_der::write_tlv(x509_der::TAG_SEQUENCE, &cert_in[0..cp2], out, 0) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+#[test]
+#[partial]
+fn test_chain_verification_and_fail_closed_cases() {
+    let root_seed = [0x11u8; 32];
+    let inter_seed = [0x22u8; 32];
+    let leaf_seed = [0x33u8; 32];
+    let root_pk = crypto_ed25519::public_key(&root_seed);
+    let inter_pk = crypto_ed25519::public_key(&inter_seed);
+    let leaf_pk = crypto_ed25519::public_key(&leaf_seed);
+
+    let mut root_buf = [0u8; 1024];
+    let root_len = build_signed_cert(
+        b"Root CA", b"Root CA", 1, b"250101000000Z", b"350101000000Z",
+        &root_pk, &root_seed, true, true, 1, false, b"", &mut root_buf,
+    );
+    let mut inter_buf = [0u8; 1024];
+    let inter_len = build_signed_cert(
+        b"Root CA", b"Inter CA", 2, b"250601000000Z", b"300601000000Z",
+        &inter_pk, &root_seed, true, true, 0, false, b"", &mut inter_buf,
+    );
+    let mut leaf_buf = [0u8; 1024];
+    let leaf_len = build_signed_cert(
+        b"Inter CA", b"api.rattle.dev", 3, b"260101000000Z", b"270101000000Z",
+        &leaf_pk, &inter_seed, false, false, 0, false, b"api.rattle.dev", &mut leaf_buf,
+    );
+    assert!(root_len > 0 && root_len <= 1024);
+    assert!(inter_len > 0 && inter_len <= 1024);
+    assert!(leaf_len > 0 && leaf_len <= 1024);
+
+    // 2026-06-15T00:00:00Z = 1781481600
+    let now_ok: u64 = 1_781_481_600;
+    assert!(verify_chain_3(&leaf_buf[0..leaf_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_ok).is_ok());
+    assert!(verify_chain_3_for_dns(&leaf_buf[0..leaf_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_ok, b"api.rattle.dev").is_ok());
+    assert!(verify_chain_3_for_dns(&leaf_buf[0..leaf_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_ok, b"evil.rattle.dev") == Err(VerifyError::HostnameMismatch));
+
+    // Expired timestamp (2028-01-01) must fail
+    let now_expired: u64 = 1_830_297_600;
+    assert!(verify_chain_3(&leaf_buf[0..leaf_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_expired) == Err(VerifyError::CertExpired));
+
+    // Not-yet-valid timestamp (2025-12-01) must fail
+    let now_early: u64 = 1_764_547_200;
+    assert!(verify_chain_3(&leaf_buf[0..leaf_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_early) == Err(VerifyError::CertNotYetValid));
+
+    // Tampered leaf signature must fail
+    let mut bad_leaf = leaf_buf;
+    bad_leaf[leaf_len - 1] ^= 0x01;
+    assert!(verify_chain_3(&bad_leaf[0..leaf_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_ok) == Err(VerifyError::InvalidSignature));
+
+    // Non-CA intermediate must fail
+    let mut non_ca_inter = [0u8; 1024];
+    let nci_len = build_signed_cert(
+        b"Root CA", b"Inter CA", 4, b"250601000000Z", b"300601000000Z",
+        &inter_pk, &root_seed, false, false, 0, false, b"", &mut non_ca_inter,
+    );
+    assert!(nci_len > 0 && nci_len <= 1024);
+    assert!(verify_chain_3(&leaf_buf[0..leaf_len], &non_ca_inter[0..nci_len], &root_buf[0..root_len], now_ok) == Err(VerifyError::IssuerNotCa));
+
+    // PathLen=0 root signing an intermediate CA must fail
+    let mut pl0_root = [0u8; 1024];
+    let pl0_len = build_signed_cert(
+        b"Root CA", b"Root CA", 5, b"250101000000Z", b"350101000000Z",
+        &root_pk, &root_seed, true, true, 0, false, b"", &mut pl0_root,
+    );
+    assert!(pl0_len > 0 && pl0_len <= 1024);
+    assert!(verify_chain_3(&leaf_buf[0..leaf_len], &inter_buf[0..inter_len], &pl0_root[0..pl0_len], now_ok) == Err(VerifyError::PathLenConstraintViolated));
+
+    // Unknown critical extension on leaf must fail
+    let mut crit_leaf = [0u8; 1024];
+    let cl_len = build_signed_cert(
+        b"Inter CA", b"api.rattle.dev", 6, b"260101000000Z", b"270101000000Z",
+        &leaf_pk, &inter_seed, false, false, 0, true, b"api.rattle.dev", &mut crit_leaf,
+    );
+    assert!(cl_len > 0 && cl_len <= 1024);
+    assert!(verify_chain_3(&crit_leaf[0..cl_len], &inter_buf[0..inter_len], &root_buf[0..root_len], now_ok) == Err(VerifyError::UnknownCriticalExtension));
+}
