@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.x509_der.crate.given use
+    read_u64-given, slice_eq-given, spans_eq-given, validate_der_tree-given,
+    validate_oid_bytes-given, write_bit_string_aligned-given, write_integer_u64-given,
+    write_raw-given, write_tlv-given
+from Rattle.x509_der.specs use MAX_DER_DEPTH
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub slice_eq {𝓁} : slice_eq-given {𝓁, _}
+slice_eq = record {
+  cmp_slice = λ now. now.i ≤ now.n;
+  cmp_slice-measure = λ now. now.n - now.i;
+}
+
+abbrev pub spans_eq {𝓁} : spans_eq-given {𝓁, _}
+spans_eq = record {
+  cmp_spans = λ now. now.i ≤ now.na;
+  cmp_spans-measure = λ now. now.na - now.i;
+}
+
+abbrev pub read_u64 {𝓁} : read_u64-given {𝓁, _}
+read_u64 = record {
+  parse_u64 = λ now.
+      (now.start ≤ now.i)
+      × (now.i ≤ now.span.end)
+      × (now.span.end ≤ length now.args.buf.now);
+  parse_u64-measure = λ now. now.span.end - now.i;
+}
+
+abbrev pub validate_oid_bytes {𝓁} : validate_oid_bytes-given {𝓁, _}
+validate_oid_bytes = record {
+  check_oid = λ now. (now.args.start ≤ now.i) × (now.i ≤ now.args.end);
+  check_oid-measure = λ now. now.args.end - now.i;
+}
+
+abbrev pub validate_der_tree {𝓁} : validate_der_tree-given {𝓁, _}
+validate_der_tree = record {
+  walk_der = λ now.
+      (now.depth ≤ MAX_DER_DEPTH)
+      × (now.max_depth ≤ MAX_DER_DEPTH)
+      × (now.pos ≤ now.cur_end)
+      × (now.cur_end ≤ length now.args.buf.now)
+      × (length now.stack ≡ MAX_DER_DEPTH)
+      × ((k : ℕ) → k < now.depth → (now.cur_end ≤ get_or now.stack k 0) × (get_or now.stack k 0 ≤ length now.args.buf.now))
+      × ((i j : ℕ) → i < j → j < now.depth → get_or now.stack j 0 ≤ get_or now.stack i 0);
+  walk_der-measure = λ now. 2 * (length now.args.buf - now.pos) + now.depth;
+}
+
+abbrev pub write_tlv {𝓁} : write_tlv-given {𝓁, _}
+write_tlv = record {
+  copy_val = λ now.
+      (now.i ≤ now.vlen)
+      × (now.hdr_end + now.vlen ≤ now.cap)
+      × (length now.out.old ≡ now.cap);
+  copy_val-measure = λ now. now.vlen - now.i;
+}
+
+abbrev pub write_integer_u64 {𝓁} : write_integer_u64-given {𝓁, _}
+write_integer_u64 = record {
+  skip_zeros = λ now. now.first ≤ 7;
+  skip_zeros-measure = λ now. 7 - now.first;
+  copy_int = λ now.
+      (now.first ≤ now.i)
+      × (now.i ≤ 8)
+      × (now.len ≤ 9)
+      × (now.len + (8 - now.i) ≤ 9);
+  copy_int-measure = λ now. 8 - now.i;
+}
+
+abbrev pub write_bit_string_aligned {𝓁} : write_bit_string_aligned-given {𝓁, _}
+write_bit_string_aligned = record {
+  copy_bits = λ now.
+      (now.i ≤ now.dlen)
+      × (now.hdr_end + 1 + now.dlen ≤ now.cap)
+      × (length now.out.old ≡ now.cap);
+  copy_bits-measure = λ now. now.dlen - now.i;
+}
+
+abbrev pub write_raw {𝓁} : write_raw-given {𝓁, _}
+write_raw = record {
+  copy_raw = λ now.
+      (now.i ≤ now.n)
+      × (now.args.pos + now.n ≤ now.cap)
+      × (length now.out.old ≡ now.cap);
+  copy_raw-measure = λ now. now.n - now.i;
+}

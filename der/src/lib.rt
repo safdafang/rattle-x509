@@ -1,0 +1,1305 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified zero-allocation strict ITU-T X.690 ASN.1 DER reader, validator, and encoder.
+
+ghost { from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌ };
+ghost { from native.List use get_or, length };
+
+pub const MAX_DER_DEPTH: usize = 32;
+pub const MAX_DER_LEN: usize = 0x7FFF_FFFF;
+
+pub const UNIX_EPOCH_OFFSET: u64 = 62_162_035_200;
+pub const MAX_UNIX_TIMESTAMP: u64 = 253_402_300_799;
+
+pub const TAG_BOOLEAN: u8 = 0x01;
+pub const TAG_INTEGER: u8 = 0x02;
+pub const TAG_BIT_STRING: u8 = 0x03;
+pub const TAG_OCTET_STRING: u8 = 0x04;
+pub const TAG_NULL: u8 = 0x05;
+pub const TAG_OID: u8 = 0x06;
+pub const TAG_UTF8_STRING: u8 = 0x0C;
+pub const TAG_PRINTABLE_STRING: u8 = 0x13;
+pub const TAG_TELETEX_STRING: u8 = 0x14;
+pub const TAG_IA5_STRING: u8 = 0x16;
+pub const TAG_UTC_TIME: u8 = 0x17;
+pub const TAG_GENERALIZED_TIME: u8 = 0x18;
+pub const TAG_BMP_STRING: u8 = 0x1E;
+pub const TAG_SEQUENCE: u8 = 0x30;
+pub const TAG_SET: u8 = 0x31;
+
+pub const TAG_CONSTRUCTED_BIT: u8 = 0x20;
+pub const TAG_CONTEXT_PRIMITIVE_0: u8 = 0x80;
+pub const TAG_CONTEXT_PRIMITIVE_1: u8 = 0x81;
+pub const TAG_CONTEXT_PRIMITIVE_2: u8 = 0x82;
+pub const TAG_CONTEXT_PRIMITIVE_6: u8 = 0x86;
+pub const TAG_CONTEXT_PRIMITIVE_7: u8 = 0x87;
+pub const TAG_CONTEXT_CONSTRUCTED_0: u8 = 0xA0;
+pub const TAG_CONTEXT_CONSTRUCTED_3: u8 = 0xA3;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum DerError {
+    UnexpectedEof,
+    TrailingBytes,
+    HighTagNumberUnsupported,
+    IndefiniteLength,
+    NonCanonicalLength,
+    UnexpectedTag,
+    DepthLimitExceeded,
+    InvalidBoolean,
+    InvalidInteger,
+    InvalidBitString,
+    InvalidNull,
+    InvalidOid,
+    InvalidTime,
+    OutputTooSmall,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Tlv {
+    pub tag: u8,
+    pub header_start: usize,
+    pub value_start: usize,
+    pub value_end: usize,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct BitStringRef {
+    pub unused_bits: u8,
+    pub data_start: usize,
+    pub data_end: usize,
+    pub next_pos: usize,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct DerTime {
+    pub abs_secs: u64,
+    pub is_generalized: bool,
+}
+
+#[inline]
+pub fn is_constructed_tag(tag: u8) -> bool {
+    (tag & TAG_CONSTRUCTED_BIT) != 0
+}
+
+#[inline]
+pub fn context_primitive_tag(n: u8) -> u8
+    requires { n < 31 }
+{
+    0x80u8 | n
+}
+
+#[inline]
+pub fn context_constructed_tag(n: u8) -> u8
+    requires { n < 31 }
+{
+    0xA0u8 | n
+}
+
+/// Converts a Unix timestamp (seconds since 1970-01-01T00:00:00Z) to absolute seconds since
+/// 0000-03-01T00:00:00Z, rejecting timestamps past 9999-12-31T23:59:59Z.
+#[inline]
+pub fn unix_to_abs(unix_secs: u64) -> Result<u64, DerError>
+    ensures bounded {
+        elim result [
+            Ok v ↦ (unix_secs ≤ specs.MAX_UNIX_TIMESTAMP)
+                × (v ≡ specs.UNIX_EPOCH_OFFSET + unix_secs)
+          | Err _ ↦ specs.MAX_UNIX_TIMESTAMP < unix_secs
+        ]
+    }
+{
+    if unix_secs > MAX_UNIX_TIMESTAMP {
+        return Err(DerError::InvalidTime);
+    }
+    Ok(UNIX_EPOCH_OFFSET + unix_secs)
+}
+
+/// Compares `buf[span.start..span.end]` against `expected`.
+pub fn slice_eq(buf: &[u8], span: Span, expected: &[u8]) -> bool
+    requires { (span.start ≤ span.end) × (span.end ≤ length buf.now) }
+{
+    let n = span.end - span.start;
+    if n != expected.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'cmp_slice: while i < n {
+        if buf[span.start + i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Compares two spans inside potentially different buffers for exact byte equality.
+pub fn spans_eq(a: &[u8], sa: Span, b: &[u8], sb: Span) -> bool
+    requires {
+        (sa.start ≤ sa.end)
+        × (sa.end ≤ length a.now)
+        × (sb.start ≤ sb.end)
+        × (sb.end ≤ length b.now)
+    }
+{
+    let na = sa.end - sa.start;
+    let nb = sb.end - sb.start;
+    if na != nb {
+        return false;
+    }
+    let mut i: usize = 0;
+    'cmp_spans: while i < na {
+        if a[sa.start + i] != b[sb.start + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Decodes a strictly canonical ITU-T X.690 DER length starting at `buf[pos..end]`.
+/// Returns `Ok((value_len, value_start))`.
+/// Rejects indefinite length (`0x80`), reserved (`0xFF`), leading zero length octets,
+/// and non-canonical long-form lengths `< 128`.
+pub fn parse_length(buf: &[u8], pos: usize, end: usize) -> Result<(usize, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures canonical {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0 ≤ end - pair.1)
+                × (pair.0 ≤ specs.MAX_DER_LEN)
+                × specs.CanonicalDerLength buf.now pos pair.0 (pair.1 - pos)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if pos >= end {
+        return Err(DerError::UnexpectedEof);
+    }
+    let first = buf[pos];
+    if first < 0x80 {
+        let val_len = first as usize;
+        let val_start = pos + 1;
+        if val_len > end - val_start {
+            return Err(DerError::UnexpectedEof);
+        }
+        return Ok((val_len, val_start));
+    }
+    if first == 0x80 {
+        return Err(DerError::IndefiniteLength);
+    }
+    if first == 0xFF {
+        return Err(DerError::NonCanonicalLength);
+    }
+    let num_octets = (first - 0x80) as usize;
+    if num_octets == 0 || num_octets > 4 {
+        return Err(DerError::NonCanonicalLength);
+    }
+    if end - pos - 1 < num_octets {
+        return Err(DerError::UnexpectedEof);
+    }
+    let b1 = buf[pos + 1] as usize;
+    if b1 == 0 {
+        return Err(DerError::NonCanonicalLength);
+    }
+    let val_len: usize = if num_octets == 1 {
+        if b1 < 128 {
+            return Err(DerError::NonCanonicalLength);
+        }
+        b1
+    } else if num_octets == 2 {
+        let b2 = buf[pos + 2] as usize;
+        b1 * 256 + b2
+    } else if num_octets == 3 {
+        let b2 = buf[pos + 2] as usize;
+        let b3 = buf[pos + 3] as usize;
+        b1 * 65536 + b2 * 256 + b3
+    } else {
+        if b1 > 0x7F {
+            return Err(DerError::NonCanonicalLength);
+        }
+        let b2 = buf[pos + 2] as usize;
+        let b3 = buf[pos + 3] as usize;
+        let b4 = buf[pos + 4] as usize;
+        b1 * 16777216 + b2 * 65536 + b3 * 256 + b4
+    };
+    let val_start = pos + 1 + num_octets;
+    if val_len > end - val_start {
+        return Err(DerError::UnexpectedEof);
+    }
+    Ok((val_len, val_start))
+}
+
+/// Reads a single strict DER TLV starting at `buf[pos..end]`.
+/// Proves strict cursor advancement (`pos + 2 <= value_start <= value_end <= end`) and
+/// canonical DER length encoding.
+pub fn read_tlv(buf: &[u8], pos: usize, end: usize) -> Result<Tlv, DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures strict_advance {
+        elim result [
+            Ok t ↦
+                (t.header_start ≡ pos)
+                × (pos + 2 ≤ t.value_start)
+                × (t.value_start ≤ t.value_end)
+                × (t.value_end ≤ end)
+                × (pos < t.value_end)
+                × specs.CanonicalDerLength buf.now (pos + 1) (t.value_end - t.value_start) (t.value_start - (pos + 1))
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if pos >= end {
+        return Err(DerError::UnexpectedEof);
+    }
+    let tag = buf[pos];
+    if (tag & 0x1F) == 0x1F {
+        return Err(DerError::HighTagNumberUnsupported);
+    }
+    let (val_len, val_start) = match parse_length(buf, pos + 1, end) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
+    Ok(Tlv {
+        tag,
+        header_start: pos,
+        value_start: val_start,
+        value_end: val_start + val_len,
+    })
+}
+
+/// Reads a single DER TLV occupying the exact slice `buf[pos..end]`, rejecting any trailing bytes.
+pub fn read_exact_tlv(buf: &[u8], pos: usize, end: usize) -> Result<Tlv, DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures exact {
+        elim result [
+            Ok t ↦
+                (t.header_start ≡ pos)
+                × (pos + 2 ≤ t.value_start)
+                × (t.value_start ≤ t.value_end)
+                × (t.value_end ≡ end)
+                × (pos < t.value_end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tlv(buf, pos, end) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if tlv.value_end != end {
+        return Err(DerError::TrailingBytes);
+    }
+    Ok(tlv)
+}
+
+/// Reads a single DER TLV matching `expected_tag`.
+pub fn read_tagged_tlv(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+    expected_tag: u8,
+) -> Result<Tlv, DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures tagged {
+        elim result [
+            Ok t ↦
+                (t.tag ≡ expected_tag)
+                × (t.header_start ≡ pos)
+                × (pos + 2 ≤ t.value_start)
+                × (t.value_start ≤ t.value_end)
+                × (t.value_end ≤ end)
+                × (pos < t.value_end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tlv(buf, pos, end) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if tlv.tag != expected_tag {
+        return Err(DerError::UnexpectedTag);
+    }
+    Ok(tlv)
+}
+
+/// Enters a constructed TLV (`SEQUENCE`, `SET`, or explicit context tag) while enforcing
+/// `depth < MAX_DER_DEPTH`.
+pub fn enter_constructed(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+    expected_tag: u8,
+    depth: usize,
+) -> Result<Tlv, DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures bounded_depth {
+        elim result [
+            Ok t ↦
+                (depth < specs.MAX_DER_DEPTH)
+                × (t.tag ≡ expected_tag)
+                × (t.header_start ≡ pos)
+                × (pos + 2 ≤ t.value_start)
+                × (t.value_start ≤ t.value_end)
+                × (t.value_end ≤ end)
+                × (pos < t.value_end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if depth >= MAX_DER_DEPTH {
+        return Err(DerError::DepthLimitExceeded);
+    }
+    if !is_constructed_tag(expected_tag) {
+        return Err(DerError::UnexpectedTag);
+    }
+    read_tagged_tlv(buf, pos, end, expected_tag)
+}
+
+/// Validates a DER BOOLEAN value slice (`0x00` for false, `0xFF` for true).
+pub fn validate_boolean_bytes(buf: &[u8], start: usize, end: usize) -> Result<bool, DerError>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    if end - start != 1 {
+        return Err(DerError::InvalidBoolean);
+    }
+    let b = buf[start];
+    if b == 0x00 {
+        Ok(false)
+    } else if b == 0xFF {
+        Ok(true)
+    } else {
+        Err(DerError::InvalidBoolean)
+    }
+}
+
+/// Reads a strict DER BOOLEAN TLV.
+pub fn read_boolean(buf: &[u8], pos: usize, end: usize) -> Result<(bool, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦ (pos < pair.1) × (pair.1 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tagged_tlv(buf, pos, end, TAG_BOOLEAN) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let val = match validate_boolean_bytes(buf, tlv.value_start, tlv.value_end) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    Ok((val, tlv.value_end))
+}
+
+/// Reads a strict DER NULL TLV (`05 00`).
+pub fn read_null(buf: &[u8], pos: usize, end: usize) -> Result<usize, DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok next_pos ↦ (pos < next_pos) × (next_pos ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tagged_tlv(buf, pos, end, TAG_NULL) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if tlv.value_end != tlv.value_start {
+        return Err(DerError::InvalidNull);
+    }
+    Ok(tlv.value_end)
+}
+
+/// Validates minimal signed two's-complement DER INTEGER value bytes (X.690 Section 8.3).
+pub fn validate_integer_bytes(buf: &[u8], start: usize, end: usize) -> Result<(), DerError>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    let len = end - start;
+    if len == 0 {
+        return Err(DerError::InvalidInteger);
+    }
+    if len >= 2 {
+        let b0 = buf[start];
+        let b1 = buf[start + 1];
+        if b0 == 0x00 && (b1 & 0x80) == 0 {
+            return Err(DerError::InvalidInteger);
+        }
+        if b0 == 0xFF && (b1 & 0x80) != 0 {
+            return Err(DerError::InvalidInteger);
+        }
+    }
+    Ok(())
+}
+
+/// Reads a strict DER INTEGER TLV, returning its value span and next cursor offset.
+pub fn read_integer_span(buf: &[u8], pos: usize, end: usize) -> Result<(Span, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0.start < pair.0.end)
+                × (pair.0.end ≡ pair.1)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tagged_tlv(buf, pos, end, TAG_INTEGER) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if validate_integer_bytes(buf, tlv.value_start, tlv.value_end).is_err() {
+        return Err(DerError::InvalidInteger);
+    }
+    if tlv.value_start >= tlv.value_end {
+        return Err(DerError::InvalidInteger);
+    }
+    Ok((Span { start: tlv.value_start, end: tlv.value_end }, tlv.value_end))
+}
+
+/// Reads a strict non-negative DER INTEGER TLV (`(first_byte & 0x80) == 0`).
+pub fn read_non_negative_integer_span(
+    buf: &[u8],
+    pos: usize,
+    end: usize,
+) -> Result<(Span, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0.start < pair.0.end)
+                × (pair.0.end ≡ pair.1)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (span, next_pos) = match read_integer_span(buf, pos, end) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    if (buf[span.start] & 0x80) != 0 {
+        return Err(DerError::InvalidInteger);
+    }
+    Ok((span, next_pos))
+}
+
+/// Reads a strict non-negative DER INTEGER TLV fitting in `u64`.
+pub fn read_u64(buf: &[u8], pos: usize, end: usize) -> Result<(u64, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦ (pos < pair.1) × (pair.1 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (span, next_pos) = match read_non_negative_integer_span(buf, pos, end) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let mut start = span.start;
+    let len = span.end - start;
+    if len == 9 && buf[start] == 0x00 {
+        start += 1;
+    } else if len > 8 {
+        return Err(DerError::InvalidInteger);
+    }
+    let mut acc: u64 = 0;
+    let mut i: usize = start;
+    'parse_u64: while i < span.end {
+        acc = (acc << 8) | (buf[i] as u64);
+        i += 1;
+    }
+    Ok((acc, next_pos))
+}
+
+/// Validates strict DER BIT STRING value bytes (X.690 Section 11.2.2):
+/// non-empty, `unused_bits <= 7`, `len == 1 -> unused_bits == 0`, and zeroed unused padding bits.
+pub fn validate_bit_string_bytes(buf: &[u8], start: usize, end: usize) -> Result<u8, DerError>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+    ensures valid_unused {
+        elim result [
+            Ok u ↦ (u ≤ 7) × (start < end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let len = end - start;
+    if len == 0 {
+        return Err(DerError::InvalidBitString);
+    }
+    let unused = buf[start];
+    if unused > 7 {
+        return Err(DerError::InvalidBitString);
+    }
+    if len == 1 {
+        if unused != 0 {
+            return Err(DerError::InvalidBitString);
+        }
+        return Ok(0);
+    }
+    if unused > 0 {
+        let last = buf[end - 1];
+        let mask: u8 = ((1u16 << (unused as u16)) - 1) as u8;
+        if (last & mask) != 0 {
+            return Err(DerError::InvalidBitString);
+        }
+    }
+    Ok(unused)
+}
+
+/// Reads a strict DER BIT STRING TLV.
+pub fn read_bit_string(buf: &[u8], pos: usize, end: usize) -> Result<BitStringRef, DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok bs ↦
+                (bs.unused_bits ≤ 7)
+                × (pos < bs.next_pos)
+                × (bs.next_pos ≤ end)
+                × (bs.data_start ≤ bs.data_end)
+                × (bs.data_end ≡ bs.next_pos)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tagged_tlv(buf, pos, end, TAG_BIT_STRING) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    let unused = match validate_bit_string_bytes(buf, tlv.value_start, tlv.value_end) {
+        Ok(u) => u,
+        Err(e) => return Err(e),
+    };
+    Ok(BitStringRef {
+        unused_bits: unused,
+        data_start: tlv.value_start + 1,
+        data_end: tlv.value_end,
+        next_pos: tlv.value_end,
+    })
+}
+
+/// Reads a strict DER OCTET STRING TLV.
+pub fn read_octet_string(buf: &[u8], pos: usize, end: usize) -> Result<(Span, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0.start ≤ pair.0.end)
+                × (pair.0.end ≡ pair.1)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tagged_tlv(buf, pos, end, TAG_OCTET_STRING) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    Ok((Span { start: tlv.value_start, end: tlv.value_end }, tlv.value_end))
+}
+
+/// Validates DER OBJECT IDENTIFIER value bytes: non-empty, canonical minimal base-128 VLQ
+/// subidentifiers (no leading `0x80`), and terminating byte with MSB clear.
+pub fn validate_oid_bytes(buf: &[u8], start: usize, end: usize) -> Result<(), DerError>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    if start >= end {
+        return Err(DerError::InvalidOid);
+    }
+    let mut i: usize = start;
+    let mut at_subid_start: bool = true;
+    'check_oid: while i < end {
+        let b = buf[i];
+        if at_subid_start && b == 0x80 {
+            return Err(DerError::InvalidOid);
+        }
+        at_subid_start = (b & 0x80) == 0;
+        i += 1;
+    }
+    if !at_subid_start {
+        return Err(DerError::InvalidOid);
+    }
+    Ok(())
+}
+
+/// Reads a strict DER OBJECT IDENTIFIER TLV.
+pub fn read_oid(buf: &[u8], pos: usize, end: usize) -> Result<(Span, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦
+                (pos < pair.1)
+                × (pair.1 ≤ end)
+                × (pair.0.start < pair.0.end)
+                × (pair.0.end ≡ pair.1)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tagged_tlv(buf, pos, end, TAG_OID) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if validate_oid_bytes(buf, tlv.value_start, tlv.value_end).is_err() {
+        return Err(DerError::InvalidOid);
+    }
+    if tlv.value_start >= tlv.value_end {
+        return Err(DerError::InvalidOid);
+    }
+    Ok((Span { start: tlv.value_start, end: tlv.value_end }, tlv.value_end))
+}
+
+#[inline]
+fn parse_2_digits(buf: &[u8], off: usize) -> Result<u64, DerError>
+    requires { off + 2 ≤ length buf.now }
+    ensures range {
+        elim result [
+            Ok v ↦ v ≤ 99
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let d0 = buf[off];
+    let d1 = buf[off + 1];
+    if d0 < b'0' || d0 > b'9' || d1 < b'0' || d1 > b'9' {
+        return Err(DerError::InvalidTime);
+    }
+    Ok(((d0 - b'0') as u64) * 10 + ((d1 - b'0') as u64))
+}
+
+#[inline]
+fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0))
+}
+
+#[inline]
+fn days_in_month(year: u64, month: u64) -> u64
+    ensures { result ≤ 31 }
+{
+    if month == 1 || month == 3 || month == 5 || month == 7
+        || month == 8 || month == 10 || month == 12
+    {
+        31
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+/// Converts a validated Gregorian UTC timestamp (`1 <= year <= 9999`) to absolute seconds
+/// since `0000-03-01T00:00:00Z` using Howard Hinnant's civil-from-days formula.
+fn civil_to_abs_secs(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> Result<u64, DerError> {
+    if year < 1 || year > 9999 {
+        return Err(DerError::InvalidTime);
+    }
+    if month < 1 || month > 12 {
+        return Err(DerError::InvalidTime);
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(DerError::InvalidTime);
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(DerError::InvalidTime);
+    }
+    let y_adj = if month <= 2 { year - 1 } else { year };
+    let era = y_adj / 400;
+    let yoe = y_adj - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe;
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Validates and parses strict DER UTCTime value bytes (`YYMMDDHHMMSSZ`, RFC 5280 Section 4.1.2.5.1).
+pub fn parse_utc_time_bytes(buf: &[u8], start: usize, end: usize) -> Result<u64, DerError>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    if end - start != 13 {
+        return Err(DerError::InvalidTime);
+    }
+    if buf[start + 12] != b'Z' {
+        return Err(DerError::InvalidTime);
+    }
+    let yy = match parse_2_digits(buf, start) { Ok(v) => v, Err(e) => return Err(e) };
+    let month = match parse_2_digits(buf, start + 2) { Ok(v) => v, Err(e) => return Err(e) };
+    let day = match parse_2_digits(buf, start + 4) { Ok(v) => v, Err(e) => return Err(e) };
+    let hour = match parse_2_digits(buf, start + 6) { Ok(v) => v, Err(e) => return Err(e) };
+    let minute = match parse_2_digits(buf, start + 8) { Ok(v) => v, Err(e) => return Err(e) };
+    let second = match parse_2_digits(buf, start + 10) { Ok(v) => v, Err(e) => return Err(e) };
+    let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+    civil_to_abs_secs(year, month, day, hour, minute, second)
+}
+
+/// Validates and parses strict DER GeneralizedTime value bytes (`YYYYMMDDHHMMSSZ`,
+/// RFC 5280 Section 4.1.2.5.2).
+pub fn parse_generalized_time_bytes(buf: &[u8], start: usize, end: usize) -> Result<u64, DerError>
+    requires { (start ≤ end) × (end ≤ length buf.now) }
+{
+    if end - start != 15 {
+        return Err(DerError::InvalidTime);
+    }
+    if buf[start + 14] != b'Z' {
+        return Err(DerError::InvalidTime);
+    }
+    let cc = match parse_2_digits(buf, start) { Ok(v) => v, Err(e) => return Err(e) };
+    let yy = match parse_2_digits(buf, start + 2) { Ok(v) => v, Err(e) => return Err(e) };
+    let month = match parse_2_digits(buf, start + 4) { Ok(v) => v, Err(e) => return Err(e) };
+    let day = match parse_2_digits(buf, start + 6) { Ok(v) => v, Err(e) => return Err(e) };
+    let hour = match parse_2_digits(buf, start + 8) { Ok(v) => v, Err(e) => return Err(e) };
+    let minute = match parse_2_digits(buf, start + 10) { Ok(v) => v, Err(e) => return Err(e) };
+    let second = match parse_2_digits(buf, start + 12) { Ok(v) => v, Err(e) => return Err(e) };
+    let year = cc * 100 + yy;
+    civil_to_abs_secs(year, month, day, hour, minute, second)
+}
+
+/// Reads an ASN.1 `Time` CHOICE (`UTCTime` or `GeneralizedTime`).
+pub fn read_time(buf: &[u8], pos: usize, end: usize) -> Result<(DerTime, usize), DerError>
+    requires { (pos ≤ end) × (end ≤ length buf.now) }
+    ensures advance {
+        elim result [
+            Ok pair ↦ (pos < pair.1) × (pair.1 ≤ end)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let tlv = match read_tlv(buf, pos, end) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if tlv.tag == TAG_UTC_TIME {
+        let secs = match parse_utc_time_bytes(buf, tlv.value_start, tlv.value_end) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        Ok((DerTime { abs_secs: secs, is_generalized: false }, tlv.value_end))
+    } else if tlv.tag == TAG_GENERALIZED_TIME {
+        let secs = match parse_generalized_time_bytes(buf, tlv.value_start, tlv.value_end) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        Ok((DerTime { abs_secs: secs, is_generalized: true }, tlv.value_end))
+    } else {
+        Err(DerError::UnexpectedTag)
+    }
+}
+
+fn validate_primitive_tlv(buf: &[u8], tlv: Tlv) -> Result<(), DerError>
+    requires { (tlv.value_start ≤ tlv.value_end) × (tlv.value_end ≤ length buf.now) }
+{
+    if tlv.tag == TAG_BOOLEAN {
+        match validate_boolean_bytes(buf, tlv.value_start, tlv.value_end) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else if tlv.tag == TAG_INTEGER {
+        validate_integer_bytes(buf, tlv.value_start, tlv.value_end)
+    } else if tlv.tag == TAG_BIT_STRING {
+        match validate_bit_string_bytes(buf, tlv.value_start, tlv.value_end) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else if tlv.tag == TAG_NULL {
+        if tlv.value_end != tlv.value_start {
+            Err(DerError::InvalidNull)
+        } else {
+            Ok(())
+        }
+    } else if tlv.tag == TAG_OID {
+        validate_oid_bytes(buf, tlv.value_start, tlv.value_end)
+    } else if tlv.tag == TAG_UTC_TIME {
+        match parse_utc_time_bytes(buf, tlv.value_start, tlv.value_end) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else if tlv.tag == TAG_GENERALIZED_TIME {
+        match parse_generalized_time_bytes(buf, tlv.value_start, tlv.value_end) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+/// Validates an entire ASN.1 DER document iteratively with zero recursion and zero allocation.
+/// Enforces canonical TLV lengths, zero trailing bytes, primitive value rules, and hard
+/// nesting depth limit `<= MAX_DER_DEPTH`. Returns the maximum nesting depth observed.
+pub fn validate_der_tree(buf: &[u8]) -> Result<usize, DerError>
+    ensures bounded {
+        elim result [
+            Ok max_d ↦ max_d ≤ specs.MAX_DER_DEPTH
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let buf_len = buf.len();
+    let top = match read_exact_tlv(buf, 0, buf_len) {
+        Ok(t) => t,
+        Err(e) => return Err(e),
+    };
+    if !is_constructed_tag(top.tag) {
+        match validate_primitive_tlv(buf, top) {
+            Ok(()) => return Ok(0),
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut stack = [0usize; 32];
+    stack[0] = top.value_end;
+    let mut depth: usize = 1;
+    let mut max_depth: usize = 1;
+    let mut pos: usize = top.value_start;
+    let mut cur_end: usize = top.value_end;
+
+    'walk_der: while depth > 0 {
+        if pos == cur_end {
+            depth -= 1;
+            cur_end = stack[depth];
+        } else {
+            let tlv = match read_tlv(buf, pos, cur_end) {
+                Ok(t) => t,
+                Err(e) => return Err(e),
+            };
+            if is_constructed_tag(tlv.tag) {
+                if depth >= MAX_DER_DEPTH {
+                    return Err(DerError::DepthLimitExceeded);
+                }
+                stack[depth] = cur_end;
+                depth += 1;
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+                pos = tlv.value_start;
+                cur_end = tlv.value_end;
+            } else {
+                match validate_primitive_tlv(buf, tlv) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                pos = tlv.value_end;
+            }
+        }
+    }
+    Ok(max_depth)
+}
+
+/// Returns the canonical DER byte length required to encode `len`.
+#[inline]
+pub fn encoded_length_size(len: usize) -> usize
+    requires { len ≤ specs.MAX_DER_LEN }
+    ensures size_bounds {
+        (1 ≤ result)
+        × (result ≤ 5)
+        × (len < 128 → result ≡ 1)
+        × ((128 ≤ len) × (len < 256) → result ≡ 2)
+        × ((256 ≤ len) × (len < 65536) → result ≡ 3)
+        × ((65536 ≤ len) × (len < 16777216) → result ≡ 4)
+        × (16777216 ≤ len → result ≡ 5)
+    }
+{
+    if len < 128 {
+        1
+    } else if len < 256 {
+        2
+    } else if len < 65536 {
+        3
+    } else if len < 16777216 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Writes a strictly canonical DER length encoding for `len` into `out[pos..]`.
+/// Proves in AnTT that the written bytes satisfy `CanonicalDerLength`.
+pub fn write_length(len: usize, out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { (pos ≤ length out.old) × (len ≤ specs.MAX_DER_LEN) }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures canonical_written {
+        elim result [
+            Ok next_pos ↦
+                (pos < next_pos)
+                × (next_pos ≤ length out.old)
+                × specs.CanonicalDerLength out.new pos len (next_pos - pos)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let cap = out.len();
+    let need = encoded_length_size(len);
+    if need > cap - pos {
+        return Err(DerError::OutputTooSmall);
+    }
+    if len < 128 {
+        out[pos] = len as u8;
+        Ok(pos + 1)
+    } else if len < 256 {
+        out[pos] = 0x81u8;
+        out[pos + 1] = len as u8;
+        Ok(pos + 2)
+    } else if len < 65536 {
+        out[pos] = 0x82u8;
+        out[pos + 1] = (len / 256) as u8;
+        out[pos + 2] = (len % 256) as u8;
+        Ok(pos + 3)
+    } else if len < 16777216 {
+        out[pos] = 0x83u8;
+        out[pos + 1] = (len / 65536) as u8;
+        out[pos + 2] = ((len / 256) % 256) as u8;
+        out[pos + 3] = (len % 256) as u8;
+        Ok(pos + 4)
+    } else {
+        out[pos] = 0x84u8;
+        out[pos + 1] = (len / 16777216) as u8;
+        out[pos + 2] = ((len / 65536) % 256) as u8;
+        out[pos + 3] = ((len / 256) % 256) as u8;
+        out[pos + 4] = (len % 256) as u8;
+        Ok(pos + 5)
+    }
+}
+
+/// Writes a DER TLV header (`tag` + canonical `len`) at `out[pos..]`.
+pub fn write_tlv_header(
+    tag: u8,
+    len: usize,
+    out: &mut [u8],
+    pos: usize,
+) -> Result<usize, DerError>
+    requires { (pos ≤ length out.old) × (len ≤ specs.MAX_DER_LEN) }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if (tag & 0x1F) == 0x1F {
+        return Err(DerError::HighTagNumberUnsupported);
+    }
+    let cap = out.len();
+    if pos >= cap {
+        return Err(DerError::OutputTooSmall);
+    }
+    out[pos] = tag;
+    write_length(len, out, pos + 1)
+}
+
+/// Writes a complete DER TLV (`tag` + canonical length + `value`) at `out[pos..]`.
+pub fn write_tlv(
+    tag: u8,
+    value: &[u8],
+    out: &mut [u8],
+    pos: usize,
+) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let vlen = value.len();
+    if vlen > MAX_DER_LEN {
+        return Err(DerError::NonCanonicalLength);
+    }
+    let hdr_end = match write_tlv_header(tag, vlen, out, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let cap = out.len();
+    if vlen > cap - hdr_end {
+        return Err(DerError::OutputTooSmall);
+    }
+    let mut i: usize = 0;
+    'copy_val: while i < vlen {
+        out[hdr_end + i] = value[i];
+        i += 1;
+    }
+    Ok(hdr_end + vlen)
+}
+
+/// Writes a strict DER BOOLEAN TLV (`0x00` or `0xFF`).
+pub fn write_boolean(val: bool, out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let b = [if val { 0xFFu8 } else { 0x00u8 }];
+    write_tlv(TAG_BOOLEAN, b.as_slice(), out, pos)
+}
+
+/// Writes a strict DER NULL TLV (`05 00`).
+pub fn write_null(out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    write_tlv(TAG_NULL, b"", out, pos)
+}
+
+/// Writes a minimal non-negative DER INTEGER TLV for `val`.
+pub fn write_integer_u64(val: u64, out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let be = val.to_be_bytes();
+    let mut first: usize = 0;
+    'skip_zeros: while first < 7 && be[first] == 0 {
+        first += 1;
+    }
+    let mut tmp = [0u8; 9];
+    let mut len: usize = 0;
+    if (be[first] & 0x80) != 0 {
+        tmp[0] = 0x00;
+        len = 1;
+    }
+    let mut i: usize = first;
+    'copy_int: while i < 8 {
+        tmp[len] = be[i];
+        len += 1;
+        i += 1;
+    }
+    write_tlv(TAG_INTEGER, &tmp[0..len], out, pos)
+}
+
+/// Writes a byte-aligned DER BIT STRING TLV (`unused_bits = 0`).
+pub fn write_bit_string_aligned(
+    data: &[u8],
+    out: &mut [u8],
+    pos: usize,
+) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let dlen = data.len();
+    if dlen >= MAX_DER_LEN {
+        return Err(DerError::NonCanonicalLength);
+    }
+    let total = dlen + 1;
+    let hdr_end = match write_tlv_header(TAG_BIT_STRING, total, out, pos) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let cap = out.len();
+    if total > cap - hdr_end {
+        return Err(DerError::OutputTooSmall);
+    }
+    out[hdr_end] = 0x00;
+    let mut i: usize = 0;
+    'copy_bits: while i < dlen {
+        out[hdr_end + 1 + i] = data[i];
+        i += 1;
+    }
+    Ok(hdr_end + total)
+}
+
+/// Writes a DER OCTET STRING TLV.
+pub fn write_octet_string(data: &[u8], out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    write_tlv(TAG_OCTET_STRING, data, out, pos)
+}
+
+/// Writes a validated DER OBJECT IDENTIFIER TLV.
+pub fn write_oid(oid_bytes: &[u8], out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (pos + 2 ≤ next_pos) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    match validate_oid_bytes(oid_bytes, 0, oid_bytes.len()) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    write_tlv(TAG_OID, oid_bytes, out, pos)
+}
+
+/// Appends raw bytes `src` into `out[pos..]`, proving exact length bounds.
+pub fn write_raw(src: &[u8], out: &mut [u8], pos: usize) -> Result<usize, DerError>
+    requires { pos ≤ length out.old }
+    ensures len_kept { length out.new ≡ length out.old }
+    ensures written {
+        elim result [
+            Ok next_pos ↦ (next_pos ≡ pos + length src.now) × (next_pos ≤ length out.old)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let n = src.len();
+    let cap = out.len();
+    if n > cap - pos {
+        return Err(DerError::OutputTooSmall);
+    }
+    let mut i: usize = 0;
+    'copy_raw: while i < n {
+        out[pos + i] = src[i];
+        i += 1;
+    }
+    Ok(pos + n)
+}
+
+#[test]
+#[partial]
+fn test_canonical_lengths_and_ber_rejection() {
+    // Short form 0 and 127
+    assert!(parse_length(&[0x00], 0, 1) == Ok((0, 1)));
+    let mut b127 = [0u8; 128];
+    b127[0] = 0x7F;
+    assert!(parse_length(&b127, 0, 128) == Ok((127, 1)));
+
+    // Long form 128 (0x81 0x80)
+    let mut b128 = [0u8; 130];
+    b128[0] = 0x81;
+    b128[1] = 0x80;
+    assert!(parse_length(&b128, 0, 130) == Ok((128, 2)));
+
+    // Reject indefinite length 0x80
+    assert!(parse_length(&[0x80, 0x00, 0x00], 0, 3) == Err(DerError::IndefiniteLength));
+    // Reject non-canonical long form for < 128 (0x81 0x7F, 0x81 0x05)
+    assert!(parse_length(&[0x81, 0x7F, 0x00], 0, 3) == Err(DerError::NonCanonicalLength));
+    assert!(parse_length(&[0x81, 0x05, 1, 2, 3, 4, 5], 0, 7) == Err(DerError::NonCanonicalLength));
+    // Reject leading zero in long form (0x82 0x00 0x80)
+    assert!(parse_length(&[0x82, 0x00, 0x80], 0, 3) == Err(DerError::NonCanonicalLength));
+    // Reject reserved 0xFF
+    assert!(parse_length(&[0xFF, 0x01], 0, 2) == Err(DerError::NonCanonicalLength));
+
+    // Round-trip write_length -> parse_length
+    let mut buf = [0u8; 300];
+    let p0 = match write_length(0, &mut buf, 0) { Ok(p) => p, Err(_) => 0 };
+    assert!(p0 == 1 && parse_length(&buf, 0, 300) == Ok((0, 1)));
+    let p128 = match write_length(128, &mut buf, 0) { Ok(p) => p, Err(_) => 0 };
+    assert!(p128 == 2 && parse_length(&buf, 0, 300) == Ok((128, 2)));
+    let p260 = match write_length(260, &mut buf, 0) { Ok(p) => p, Err(_) => 0 };
+    assert!(p260 == 3 && parse_length(&buf, 0, 300) == Ok((260, 3)));
+}
+
+#[test]
+#[partial]
+fn test_primitives_and_depth_limit() {
+    // BOOLEAN strict DER
+    assert!(read_boolean(&[0x01, 0x01, 0x00], 0, 3) == Ok((false, 3)));
+    assert!(read_boolean(&[0x01, 0x01, 0xFF], 0, 3) == Ok((true, 3)));
+    assert!(read_boolean(&[0x01, 0x01, 0x01], 0, 3) == Err(DerError::InvalidBoolean));
+
+    // INTEGER minimal signed encoding
+    assert!(read_u64(&[0x02, 0x01, 0x00], 0, 3) == Ok((0, 3)));
+    assert!(read_u64(&[0x02, 0x01, 0x7F], 0, 3) == Ok((127, 3)));
+    assert!(read_u64(&[0x02, 0x02, 0x00, 0x80], 0, 4) == Ok((128, 4)));
+    assert!(read_u64(&[0x02, 0x02, 0x00, 0x7F], 0, 4) == Err(DerError::InvalidInteger));
+    assert!(read_u64(&[0x02, 0x01, 0x80], 0, 3) == Err(DerError::InvalidInteger));
+    assert!(validate_integer_bytes(&[0xFF, 0x80], 0, 2) == Err(DerError::InvalidInteger));
+    assert!(validate_integer_bytes(&[0xFF, 0x7F], 0, 2) == Ok(()));
+
+    // BIT STRING padding bit check
+    assert!(read_bit_string(&[0x03, 0x02, 0x03, 0xF8], 0, 4).is_ok());
+    assert!(read_bit_string(&[0x03, 0x02, 0x03, 0xF9], 0, 4) == Err(DerError::InvalidBitString));
+    assert!(read_bit_string(&[0x03, 0x01, 0x01], 0, 3) == Err(DerError::InvalidBitString));
+    assert!(read_bit_string(&[0x03, 0x01, 0x00], 0, 3).is_ok());
+
+    // OID canonical VLQ check (Ed25519 = 1.3.101.112 = 2B 65 70)
+    assert!(read_oid(&[0x06, 0x03, 0x2B, 0x65, 0x70], 0, 5).is_ok());
+    assert!(read_oid(&[0x06, 0x03, 0x2B, 0x80, 0x01], 0, 5) == Err(DerError::InvalidOid));
+    assert!(read_oid(&[0x06, 0x02, 0x2B, 0x81], 0, 4) == Err(DerError::InvalidOid));
+
+    // UTCTime & GeneralizedTime exact Unix timestamps
+    // 1970-01-01T00:00:00Z -> UNIX_EPOCH_OFFSET
+    assert!(parse_utc_time_bytes(b"700101000000Z", 0, 13) == Ok(UNIX_EPOCH_OFFSET));
+    // 2026-12-20T00:00:00Z -> 1797724800
+    assert!(parse_utc_time_bytes(b"261220000000Z", 0, 13) == Ok(UNIX_EPOCH_OFFSET + 1_797_724_800));
+    // 2050-01-01T00:00:00Z -> 2524608000
+    assert!(parse_generalized_time_bytes(b"20500101000000Z", 0, 15) == Ok(UNIX_EPOCH_OFFSET + 2_524_608_000));
+    // Leap day valid in 2024, invalid in 2025
+    assert!(parse_utc_time_bytes(b"240229120000Z", 0, 13).is_ok());
+    assert!(parse_utc_time_bytes(b"250229120000Z", 0, 13) == Err(DerError::InvalidTime));
+
+    // Nested SEQUENCE bomb exceeding MAX_DER_DEPTH (33 nested SEQUENCEs)
+    let mut bomb = [0u8; 68];
+    let mut i: usize = 0;
+    while i < 33 {
+        bomb[i * 2] = TAG_SEQUENCE;
+        bomb[i * 2 + 1] = ((33 - i - 1) * 2 + 2) as u8;
+        i += 1;
+    }
+    bomb[66] = TAG_NULL;
+    bomb[67] = 0x00;
+    assert!(validate_der_tree(&bomb) == Err(DerError::DepthLimitExceeded));
+
+    // Valid depth 32 SEQUENCE succeeds
+    let mut ok32 = [0u8; 66];
+    let mut j: usize = 0;
+    while j < 32 {
+        ok32[j * 2] = TAG_SEQUENCE;
+        ok32[j * 2 + 1] = ((32 - j - 1) * 2 + 2) as u8;
+        j += 1;
+    }
+    ok32[64] = TAG_NULL;
+    ok32[65] = 0x00;
+    assert!(validate_der_tree(&ok32) == Ok(32));
+
+    // Trailing byte rejected
+    assert!(validate_der_tree(&[0x05, 0x00, 0x00]) == Err(DerError::TrailingBytes));
+}

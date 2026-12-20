@@ -1,0 +1,144 @@
+-- Formal specifications and theorems for strict ITU-T X.690 ASN.1 DER decoding and encoding.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt
+from native.List use get_or, length
+from std.List use List
+from std.Path use subst, ◌≡◌
+
+abbrev pub MAX_DER_DEPTH : ℕ
+MAX_DER_DEPTH = 32
+
+abbrev pub MAX_DER_LEN : ℕ
+MAX_DER_LEN = 2147483647
+
+abbrev pub UNIX_EPOCH_OFFSET : ℕ
+UNIX_EPOCH_OFFSET = 62162035200
+
+abbrev pub MAX_UNIX_TIMESTAMP : ℕ
+MAX_UNIX_TIMESTAMP = 253402300799
+
+-- Canonical DER length encoding at `buf[pos .. pos + len_bytes]` decoding to `val_len`:
+-- - Short form (`len_bytes == 1`): first byte `< 128` and equals `val_len`.
+-- - Long form (`2 <= len_bytes <= 5`): first byte is `0x80 + (len_bytes - 1)` (never 0x80 indefinite),
+--   first length octet is non-zero (no leading zeros), and `val_len >= 128` (minimal length).
+abbrev pub CanonicalDerLength : List ℕ → ℕ → ℕ → ℕ → Type 0
+CanonicalDerLength buf pos val_len len_bytes =
+    (1 ≤ len_bytes)
+    × (len_bytes ≤ 5)
+    × (len_bytes ≡ 1 → (get_or buf pos 0 < 128) × (val_len ≡ get_or buf pos 0))
+    × (2 ≤ len_bytes
+        → (get_or buf pos 0 ≡ 128 + (len_bytes - 1))
+            × (1 ≤ get_or buf (pos + 1) 0)
+            × (128 ≤ val_len))
+
+-- Theorem: indefinite length (0x80) can never satisfy CanonicalDerLength.
+pub canonical_rejects_indefinite : (buf : List ℕ) (pos val_len len_bytes : ℕ)
+    → CanonicalDerLength buf pos val_len len_bytes
+    → get_or buf pos 0 ≡ 128
+    → ⊥
+canonical_rejects_indefinite buf pos val_len len_bytes h h80 =
+    elim (dec_lt len_bytes 2) [
+      | yes hlt ↦
+          let (hb, _) = h.2 (omega only (h.0, hlt)) in
+          absurd (omega only (hb, h80))
+      | no hge ↦
+          let (hb, _, _) = h.3 (omega only (hge)) in
+          absurd (omega only (hb, h80, hge))
+    ]
+
+-- Theorem: long-form canonical DER length is always >= 128.
+pub canonical_long_form_ge_128 : (buf : List ℕ) (pos val_len len_bytes : ℕ)
+    → CanonicalDerLength buf pos val_len len_bytes
+    → 2 ≤ len_bytes
+    → 128 ≤ val_len
+canonical_long_form_ge_128 buf pos val_len len_bytes h hge =
+    (h.3 hge).2
+
+-- Theorem: long-form canonical DER length never has a leading 0x00 octet.
+pub canonical_no_leading_zero : (buf : List ℕ) (pos val_len len_bytes : ℕ)
+    → CanonicalDerLength buf pos val_len len_bytes
+    → 2 ≤ len_bytes
+    → get_or buf (pos + 1) 0 ≡ 0
+    → ⊥
+canonical_no_leading_zero buf pos val_len len_bytes h hge hz =
+    let hpos = (h.3 hge).1 in
+    absurd (omega only (hpos, hz))
+
+-- Theorem: any value length < 128 must use 1-byte short form.
+pub canonical_short_form_required : (buf : List ℕ) (pos val_len len_bytes : ℕ)
+    → CanonicalDerLength buf pos val_len len_bytes
+    → val_len < 128
+    → len_bytes ≡ 1
+canonical_short_form_required buf pos val_len len_bytes h hlt =
+    elim (dec_lt len_bytes 2) [
+      | yes h1 ↦ omega only (h.0, h1)
+      | no hge ↦
+          let hge128 = (h.3 (omega only (hge))).2 in
+          absurd (omega only (hlt, hge128))
+    ]
+
+-- Strict TLV cursor advancement: every decoded TLV advances the cursor by at least 2 bytes
+-- (tag + length byte), even for zero-length values.
+abbrev pub StrictTlvChain : (ℕ → ℕ) → ℕ → Type 0
+StrictTlvChain chain steps = (i : ℕ) → i < steps → chain i + 2 ≤ chain (suc i)
+
+-- Theorem: after `steps` TLV reads, cursor has advanced by at least `2 * steps`.
+pub tlv_chain_progress : (chain : ℕ → ℕ) (steps : ℕ)
+    → StrictTlvChain chain steps
+    → chain 0 + 2 * steps ≤ chain steps
+tlv_chain_progress chain zero h = omega
+tlv_chain_progress chain (suc s) h =
+    let ih = tlv_chain_progress chain s (λ k hk. h k (omega only (hk))) in
+    let step = h s (omega) in
+    omega only (ih, step)
+
+-- Theorem: a sequence of TLV cursor positions is strictly increasing and can never cycle.
+pub tlv_chain_strict_lt : (chain : ℕ → ℕ) (steps : ℕ)
+    → StrictTlvChain chain steps
+    → (i j : ℕ) → i < j → j ≤ steps
+    → chain i < chain j
+tlv_chain_strict_lt chain zero h i j hij hj = absurd (omega only (hij, hj))
+tlv_chain_strict_lt chain (suc s) h i zero hij hj = absurd (omega only (hij))
+tlv_chain_strict_lt chain (suc s) h i (suc j) hij hj =
+    let step_j : chain j + 2 ≤ chain (suc j) = h j (omega only (hj)) in
+    elim (dec_lt i j) [
+      | yes hlt ↦
+          let ih = tlv_chain_strict_lt chain s (λ k hk. h k (omega only (hk))) i j hlt (omega only (hj)) in
+          omega only (step_j, ih)
+      | no hge ↦
+          let eq_ij : j ≡ i = omega only (hij, hge) in
+          let step_i : chain i + 2 ≤ chain (suc j) = subst (λ k. chain k + 2 ≤ chain (suc j)) eq_ij step_j in
+          omega only (step_i)
+    ]
+
+-- Corollary: TLV cursor iteration can never revisit an earlier position (no infinite loop).
+pub tlv_cursor_no_loop : (chain : ℕ → ℕ) (steps : ℕ)
+    → StrictTlvChain chain steps
+    → (i j : ℕ) → i < j → j ≤ steps
+    → chain j ≡ chain i
+    → ⊥
+tlv_cursor_no_loop chain steps h i j hij hj heq =
+    let hlt = tlv_chain_strict_lt chain steps h i j hij hj in
+    omega only (hlt, heq)
+
+-- Corollary: bounded termination for any TLV walk inside a buffer of length `end_pos`.
+pub tlv_walk_bounded : (chain : ℕ → ℕ) (steps end_pos : ℕ)
+    → StrictTlvChain chain steps
+    → chain steps ≤ end_pos
+    → 2 * steps ≤ end_pos - chain 0
+tlv_walk_bounded chain steps end_pos h hle =
+    let prog = tlv_chain_progress chain steps h in
+    omega only (prog, hle)
+
+-- Theorem: strict nesting depth bound guarantees frame stack index always stays within MAX_DER_DEPTH.
+pub depth_descent_safe : (depth : ℕ) → depth < MAX_DER_DEPTH → depth + 1 ≤ MAX_DER_DEPTH
+depth_descent_safe depth h = omega only (h)
+
+-- Theorem: iterative DER tree measure `2 * (end - pos) + depth` strictly decreases when entering
+-- a constructed TLV (header consumes >= 2 bytes while depth increments by 1).
+pub der_tree_enter_descent : (end_pos pos next_pos depth : ℕ)
+    → pos + 2 ≤ next_pos
+    → next_pos ≤ end_pos
+    → 2 * (end_pos - next_pos) + (depth + 1) < 2 * (end_pos - pos) + depth
+der_tree_enter_descent end_pos pos next_pos depth hstep hle = omega only (hstep, hle)
