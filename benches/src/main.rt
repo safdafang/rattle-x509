@@ -1,0 +1,324 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Reproducible proved O3 single-threaded benchmarks for rattle-x509 (us/op and ops/s).
+
+use std::time::Instant;
+use rattle_x509::{cert, der, verify};
+
+#[partial]
+#[unconfined]
+fn report_us(label: &str, iters: u64, nanos: u128, cert_bytes: usize, sink: u64) {
+    let us_x100 = if iters > 0 && nanos < 1_000_000_000_000_000 {
+        nanos / ((iters as u128) * 10)
+    } else {
+        0
+    };
+    let ops_per_sec = if nanos > 0 && nanos < 1_000_000_000_000_000 {
+        ((iters as u128) * 1_000_000_000) / nanos
+    } else {
+        0
+    };
+    println!(
+        "{:<36} {:>6}.{:02} us/op   {:>10} ops/s   ({:>3} B, sink={})",
+        label,
+        us_x100 / 100,
+        us_x100 % 100,
+        ops_per_sec,
+        cert_bytes,
+        sink & 0xff
+    );
+}
+
+#[partial]
+fn build_bench_cert(
+    issuer_cn: &[u8],
+    subject_cn: &[u8],
+    serial: u64,
+    not_before_utc: &[u8],
+    not_after_utc: &[u8],
+    subject_pk: &[u8; 32],
+    issuer_seed: &[u8; 32],
+    is_ca: bool,
+    has_path_len: bool,
+    path_len: u64,
+    dns_san: &[u8],
+    out: &mut [u8],
+) -> usize {
+    let mut i_atv = [0u8; 64];
+    let ip0 = match der::write_oid(cert::OID_ATTR_COMMON_NAME.as_slice(), &mut i_atv, 0) { Ok(n) => n, Err(_) => return 0 };
+    let ip1 = match der::write_tlv(der::TAG_UTF8_STRING, issuer_cn, &mut i_atv, ip0) { Ok(n) => n, Err(_) => return 0 };
+    let mut i_seq = [0u8; 72];
+    let il1 = match der::write_tlv(der::TAG_SEQUENCE, &i_atv[0..ip1], &mut i_seq, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut i_set = [0u8; 80];
+    let il2 = match der::write_tlv(der::TAG_SET, &i_seq[0..il1], &mut i_set, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut issuer_der = [0u8; 88];
+    let issuer_len = match der::write_tlv(der::TAG_SEQUENCE, &i_set[0..il2], &mut issuer_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut s_atv = [0u8; 64];
+    let sp0 = match der::write_oid(cert::OID_ATTR_COMMON_NAME.as_slice(), &mut s_atv, 0) { Ok(n) => n, Err(_) => return 0 };
+    let sp1 = match der::write_tlv(der::TAG_UTF8_STRING, subject_cn, &mut s_atv, sp0) { Ok(n) => n, Err(_) => return 0 };
+    let mut s_seq = [0u8; 72];
+    let sl1 = match der::write_tlv(der::TAG_SEQUENCE, &s_atv[0..sp1], &mut s_seq, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut s_set = [0u8; 80];
+    let sl2 = match der::write_tlv(der::TAG_SET, &s_seq[0..sl1], &mut s_set, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut subject_der = [0u8; 88];
+    let subject_len = match der::write_tlv(der::TAG_SEQUENCE, &s_set[0..sl2], &mut subject_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut oid_buf = [0u8; 8];
+    let oid_len = match der::write_oid(cert::OID_ED25519.as_slice(), &mut oid_buf, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut alg_der = [0u8; 16];
+    let alg_len = match der::write_tlv(der::TAG_SEQUENCE, &oid_buf[0..oid_len], &mut alg_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut val_in = [0u8; 48];
+    let vp0 = match der::write_tlv(der::TAG_UTC_TIME, not_before_utc, &mut val_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let vp1 = match der::write_tlv(der::TAG_UTC_TIME, not_after_utc, &mut val_in, vp0) { Ok(n) => n, Err(_) => return 0 };
+    let mut val_der = [0u8; 56];
+    let val_len = match der::write_tlv(der::TAG_SEQUENCE, &val_in[0..vp1], &mut val_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut spki_in = [0u8; 64];
+    let kp0 = match der::write_raw(&alg_der[0..alg_len], &mut spki_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let kp1 = match der::write_bit_string_aligned(subject_pk.as_slice(), &mut spki_in, kp0) { Ok(n) => n, Err(_) => return 0 };
+    let mut spki_der = [0u8; 72];
+    let spki_len = match der::write_tlv(der::TAG_SEQUENCE, &spki_in[0..kp1], &mut spki_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut exts_body = [0u8; 256];
+    let mut ep: usize = 0;
+
+    let mut bc_in = [0u8; 16];
+    let mut bp: usize = 0;
+    if is_ca {
+        bp = match der::write_boolean(true, &mut bc_in, bp) { Ok(n) => n, Err(_) => return 0 };
+        if has_path_len {
+            bp = match der::write_integer_u64(path_len, &mut bc_in, bp) { Ok(n) => n, Err(_) => return 0 };
+        }
+    }
+    let mut bc_val = [0u8; 24];
+    let bc_val_len = match der::write_tlv(der::TAG_SEQUENCE, &bc_in[0..bp], &mut bc_val, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut ext1_in = [0u8; 48];
+    let e1p0 = match der::write_oid(cert::OID_EXT_BASIC_CONSTRAINTS.as_slice(), &mut ext1_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let e1p1 = match der::write_boolean(true, &mut ext1_in, e1p0) { Ok(n) => n, Err(_) => return 0 };
+    let e1p2 = match der::write_octet_string(&bc_val[0..bc_val_len], &mut ext1_in, e1p1) { Ok(n) => n, Err(_) => return 0 };
+    ep = match der::write_tlv(der::TAG_SEQUENCE, &ext1_in[0..e1p2], &mut exts_body, ep) { Ok(n) => n, Err(_) => return 0 };
+
+    let ku_val: [u8; 4] = if is_ca { [0x03, 0x02, 0x02, 0x04] } else { [0x03, 0x02, 0x07, 0x80] };
+    let mut ext_ku_in = [0u8; 32];
+    let k0 = match der::write_oid(cert::OID_EXT_KEY_USAGE.as_slice(), &mut ext_ku_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let k1 = match der::write_boolean(true, &mut ext_ku_in, k0) { Ok(n) => n, Err(_) => return 0 };
+    let k2 = match der::write_octet_string(ku_val.as_slice(), &mut ext_ku_in, k1) { Ok(n) => n, Err(_) => return 0 };
+    ep = match der::write_tlv(der::TAG_SEQUENCE, &ext_ku_in[0..k2], &mut exts_body, ep) { Ok(n) => n, Err(_) => return 0 };
+
+    if dns_san.len() > 0 {
+        let mut san_in = [0u8; 64];
+        let sv0 = match der::write_tlv(der::TAG_CONTEXT_PRIMITIVE_2, dns_san, &mut san_in, 0) { Ok(n) => n, Err(_) => return 0 };
+        let mut san_val = [0u8; 72];
+        let sv_len = match der::write_tlv(der::TAG_SEQUENCE, &san_in[0..sv0], &mut san_val, 0) { Ok(n) => n, Err(_) => return 0 };
+        let mut ext2_in = [0u8; 96];
+        let e2p0 = match der::write_oid(cert::OID_EXT_SUBJECT_ALT_NAME.as_slice(), &mut ext2_in, 0) { Ok(n) => n, Err(_) => return 0 };
+        let e2p1 = match der::write_octet_string(&san_val[0..sv_len], &mut ext2_in, e2p0) { Ok(n) => n, Err(_) => return 0 };
+        ep = match der::write_tlv(der::TAG_SEQUENCE, &ext2_in[0..e2p1], &mut exts_body, ep) { Ok(n) => n, Err(_) => return 0 };
+    }
+
+    let mut exts_seq = [0u8; 272];
+    let exts_seq_len = match der::write_tlv(der::TAG_SEQUENCE, &exts_body[0..ep], &mut exts_seq, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut exts_tag = [0u8; 288];
+    let exts_tag_len = match der::write_tlv(der::TAG_CONTEXT_CONSTRUCTED_3, &exts_seq[0..exts_seq_len], &mut exts_tag, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut ver_int = [0u8; 8];
+    let ver_int_len = match der::write_integer_u64(2, &mut ver_int, 0) { Ok(n) => n, Err(_) => return 0 };
+    let mut ver_tag = [0u8; 16];
+    let ver_tag_len = match der::write_tlv(der::TAG_CONTEXT_CONSTRUCTED_0, &ver_int[0..ver_int_len], &mut ver_tag, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut tbs_in = [0u8; 768];
+    let tp0 = match der::write_raw(&ver_tag[0..ver_tag_len], &mut tbs_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let tp1 = match der::write_integer_u64(serial, &mut tbs_in, tp0) { Ok(n) => n, Err(_) => return 0 };
+    let tp2 = match der::write_raw(&alg_der[0..alg_len], &mut tbs_in, tp1) { Ok(n) => n, Err(_) => return 0 };
+    let tp3 = match der::write_raw(&issuer_der[0..issuer_len], &mut tbs_in, tp2) { Ok(n) => n, Err(_) => return 0 };
+    let tp4 = match der::write_raw(&val_der[0..val_len], &mut tbs_in, tp3) { Ok(n) => n, Err(_) => return 0 };
+    let tp5 = match der::write_raw(&subject_der[0..subject_len], &mut tbs_in, tp4) { Ok(n) => n, Err(_) => return 0 };
+    let tp6 = match der::write_raw(&spki_der[0..spki_len], &mut tbs_in, tp5) { Ok(n) => n, Err(_) => return 0 };
+    let tp7 = match der::write_raw(&exts_tag[0..exts_tag_len], &mut tbs_in, tp6) { Ok(n) => n, Err(_) => return 0 };
+
+    let mut tbs_der = [0u8; 800];
+    let tbs_len = match der::write_tlv(der::TAG_SEQUENCE, &tbs_in[0..tp7], &mut tbs_der, 0) { Ok(n) => n, Err(_) => return 0 };
+
+    let sig = crypto_ed25519::sign(issuer_seed, &tbs_der[0..tbs_len]);
+
+    let mut cert_in = [0u8; 920];
+    let cp0 = match der::write_raw(&tbs_der[0..tbs_len], &mut cert_in, 0) { Ok(n) => n, Err(_) => return 0 };
+    let cp1 = match der::write_raw(&alg_der[0..alg_len], &mut cert_in, cp0) { Ok(n) => n, Err(_) => return 0 };
+    let cp2 = match der::write_bit_string_aligned(sig.as_slice(), &mut cert_in, cp1) { Ok(n) => n, Err(_) => return 0 };
+
+    match der::write_tlv(der::TAG_SEQUENCE, &cert_in[0..cp2], out, 0) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let root_seed = [0x11u8; 32];
+    let inter_seed = [0x22u8; 32];
+    let leaf_seed = [0x33u8; 32];
+    let root_pk = crypto_ed25519::public_key(&root_seed);
+    let inter_pk = crypto_ed25519::public_key(&inter_seed);
+    let leaf_pk = crypto_ed25519::public_key(&leaf_seed);
+
+    let mut root_buf = [0u8; 1024];
+    let root_len = build_bench_cert(
+        b"Bench Root CA", b"Bench Root CA", 1, b"250101000000Z", b"350101000000Z",
+        &root_pk, &root_seed, true, true, 1, b"", &mut root_buf,
+    );
+    let mut inter_buf = [0u8; 1024];
+    let inter_len = build_bench_cert(
+        b"Bench Root CA", b"Bench Intermediate CA", 2, b"250601000000Z", b"300601000000Z",
+        &inter_pk, &root_seed, true, true, 0, b"", &mut inter_buf,
+    );
+    let mut leaf_buf = [0u8; 1024];
+    let leaf_len = build_bench_cert(
+        b"Bench Intermediate CA", b"api.bench.example", 3, b"260101000000Z", b"270101000000Z",
+        &leaf_pk, &inter_seed, false, false, 0, b"api.bench.example", &mut leaf_buf,
+    );
+    let mut direct_leaf_buf = [0u8; 1024];
+    let direct_leaf_len = build_bench_cert(
+        b"Bench Root CA", b"direct.bench.example", 4, b"260101000000Z", b"270101000000Z",
+        &leaf_pk, &root_seed, false, false, 0, b"direct.bench.example", &mut direct_leaf_buf,
+    );
+
+    assert!(root_len > 0 && root_len <= 1024);
+    assert!(inter_len > 0 && inter_len <= 1024);
+    assert!(leaf_len > 0 && leaf_len <= 1024);
+    assert!(direct_leaf_len > 0 && direct_leaf_len <= 1024);
+
+    let root = &root_buf[0..root_len];
+    let inter = &inter_buf[0..inter_len];
+    let leaf = &leaf_buf[0..leaf_len];
+    let direct_leaf = &direct_leaf_buf[0..direct_leaf_len];
+    let now_unix: u64 = 1_781_481_600;
+
+    assert!(verify::verify_chain_3_for_dns(leaf, inter, root, now_unix, b"api.bench.example").is_ok());
+    assert!(verify::verify_chain_2(direct_leaf, root, now_unix).is_ok());
+
+    println!("=== rattle-x509 O3 benchmarks (zero-allocation, single-threaded) ===");
+
+    // 1. Strict DER tree validation
+    {
+        let mut w: u64 = 0;
+        while w < 20_000 {
+            let _ = der::validate_der_tree(leaf);
+            w += 1;
+        }
+        let iters: u64 = 1_000_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(d) = der::validate_der_tree(leaf) {
+                sink = sink.wrapping_add(d as u64);
+            }
+            i += 1;
+        }
+        report_us("der::validate_der_tree (leaf)", iters, t0.elapsed().as_nanos(), leaf_len, sink);
+    }
+
+    // 2. X.509 v3 parse_certificate (includes strict DER tree validation)
+    {
+        let mut w: u64 = 0;
+        while w < 10_000 {
+            let _ = cert::parse_certificate(leaf);
+            w += 1;
+        }
+        let iters: u64 = 500_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(c) = cert::parse_certificate(leaf) {
+                sink = sink.wrapping_add(c.extension_count as u64).wrapping_add(c.public_key[0] as u64);
+            }
+            i += 1;
+        }
+        report_us("cert::parse_certificate (v3 leaf)", iters, t0.elapsed().as_nanos(), leaf_len, sink);
+    }
+
+    // 3. Single certificate Ed25519 verify_strict
+    if let Ok(parsed_leaf) = cert::parse_certificate(leaf) {
+        let mut w: u64 = 0;
+        while w < 100 {
+            let _ = verify::verify_cert_signature(leaf, &parsed_leaf, &inter_pk);
+            w += 1;
+        }
+        let iters: u64 = 2_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if verify::verify_cert_signature(leaf, &parsed_leaf, &inter_pk).is_ok() {
+                sink = sink.wrapping_add(1);
+            }
+            i += 1;
+        }
+        report_us("verify::verify_cert_signature", iters, t0.elapsed().as_nanos(), leaf_len, sink);
+    }
+
+    // 4. 2-cert chain verification (leaf -> root)
+    {
+        let mut w: u64 = 0;
+        while w < 50 {
+            let _ = verify::verify_chain_2(direct_leaf, root, now_unix);
+            w += 1;
+        }
+        let iters: u64 = 1_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(c) = verify::verify_chain_2(direct_leaf, root, now_unix) {
+                sink = sink.wrapping_add(c.public_key[0] as u64);
+            }
+            i += 1;
+        }
+        report_us("verify::verify_chain_2 (leaf->root)", iters, t0.elapsed().as_nanos(), direct_leaf_len + root_len, sink);
+    }
+
+    // 5. Full 3-cert chain verification (leaf -> intermediate -> root)
+    {
+        let mut w: u64 = 0;
+        while w < 50 {
+            let _ = verify::verify_chain_3(leaf, inter, root, now_unix);
+            w += 1;
+        }
+        let iters: u64 = 1_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(c) = verify::verify_chain_3(leaf, inter, root, now_unix) {
+                sink = sink.wrapping_add(c.public_key[0] as u64);
+            }
+            i += 1;
+        }
+        report_us("verify::verify_chain_3 (3 certs)", iters, t0.elapsed().as_nanos(), leaf_len + inter_len + root_len, sink);
+    }
+
+    // 6. Full 3-cert chain + RFC 6125 SAN DNS check
+    {
+        let mut w: u64 = 0;
+        while w < 50 {
+            let _ = verify::verify_chain_3_for_dns(leaf, inter, root, now_unix, b"api.bench.example");
+            w += 1;
+        }
+        let iters: u64 = 1_000;
+        let mut sink: u64 = 0;
+        let t0 = Instant::now();
+        let mut i: u64 = 0;
+        while i < iters {
+            if let Ok(c) = verify::verify_chain_3_for_dns(leaf, inter, root, now_unix, b"api.bench.example") {
+                sink = sink.wrapping_add(c.san.dns_count as u64);
+            }
+            i += 1;
+        }
+        report_us("verify::verify_chain_3_for_dns", iters, t0.elapsed().as_nanos(), leaf_len + inter_len + root_len, sink);
+    }
+}
